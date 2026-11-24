@@ -553,14 +553,25 @@ impl Scene {
         let mut label_units: Vec<LabelUnit> = Vec::new();
 
         // Parts pinned to obstacles / groups: their targets are the label
-        // units of first resort, labelled by the part.
+        // units of first resort, labelled by the part. So is an I/O node
+        // with a part, for the box generated under the node's own name (a
+        // robot controller's cabinet): the cabinet is one unit under the
+        // node's name — as a one-box cabinet always was — not its `body`
+        // and its `trim` (the model is the bill's to say).
         let part_targets: Vec<(&str, PartTargetKind, String)> = self
             .parts()
             .iter()
-            .filter(|p| matches!(p.kind, PartTargetKind::Obstacle | PartTargetKind::Group))
+            .filter(|p| {
+                matches!(
+                    p.kind,
+                    PartTargetKind::Obstacle | PartTargetKind::Group | PartTargetKind::IoNode
+                )
+            })
             .map(|p| {
                 let mut label = last_segment(&p.target).to_string();
-                if let Some(model) = &p.part.model {
+                if p.kind == PartTargetKind::IoNode {
+                    // The node's name alone.
+                } else if let Some(model) = &p.part.model {
                     label = format!("{label} ({model})");
                 } else if let Some(catalog) = &p.part.catalog {
                     label = format!("{label} ({})", catalog.id);
@@ -629,7 +640,9 @@ impl Scene {
                 .iter()
                 .filter(|(target, kind, _)| match kind {
                     PartTargetKind::Obstacle => *target == o.name,
-                    PartTargetKind::Group => o.name.starts_with(&format!("{target}/")),
+                    PartTargetKind::Group | PartTargetKind::IoNode => {
+                        o.name.starts_with(&format!("{target}/"))
+                    }
                     _ => false,
                 })
                 .min_by_key(|(target, _, _)| target.len());
@@ -665,9 +678,9 @@ impl Scene {
 
         // ---- robots ----------------------------------------------------
         for (index, robot) in self.robots().iter().enumerate() {
-            // A machine tool's axes stand inside the machine's own outline:
+            // A machine's mechanism stands inside the machine's own outline:
             // no base to mark, no reach to draw.
-            if self.is_nc_machine(index) {
+            if self.is_machine_mechanism(index) {
                 continue;
             }
             let base = robot.base_pose().translation.vector;
@@ -2123,6 +2136,70 @@ mod tests {
         assert!(labels.contains(&"Pedestal (PD-500)"), "{labels:?}");
         assert!(!labels.contains(&"Pedestal"), "{labels:?}");
         assert!(!labels.contains(&"World"), "{labels:?}");
+    }
+
+    /// A controller's cabinet stands under its I/O node's name and the
+    /// node carries the part: the plan labels the cabinet once, by the
+    /// node's name, however many boxes draw it.
+    #[test]
+    fn a_cabinet_under_an_io_nodes_name_is_labelled_by_the_node() {
+        let mut scene = scene();
+        for name in [
+            "arm_ctrl/body",
+            "arm_ctrl/trim/door0",
+            "arm_ctrl/trim/handle0",
+        ] {
+            scene
+                .add_obstacle(
+                    name,
+                    Geometry::Box {
+                        size: Vector3::new(0.3, 0.3, 0.3),
+                    },
+                    Isometry3::translation(1.5, 0.0, 0.5),
+                )
+                .unwrap();
+        }
+        scene
+            .upsert_io_node(crate::iomap::IoNode {
+                name: "arm_ctrl".into(),
+                kind: crate::iomap::IoNodeKind::Plc,
+                programs: Vec::new(),
+                uplink: None,
+                channels: Vec::new(),
+                place: None,
+                model: None,
+                monitor: false,
+            })
+            .unwrap();
+        scene
+            .set_part(
+                "arm_ctrl",
+                Some(PartTargetKind::IoNode),
+                Part {
+                    model: Some("RC-1".into()),
+                    ..Part::default()
+                },
+            )
+            .unwrap();
+        let sheet = scene.layout(&LayoutOptions::default());
+        let labels: Vec<&str> = sheet
+            .items
+            .iter()
+            .filter(|i| i.layer == LayoutLayer::Label)
+            .filter_map(|i| match &i.shape {
+                LayoutShape::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            labels.iter().filter(|l| **l == "arm_ctrl").count(),
+            1,
+            "{labels:?}"
+        );
+        assert!(
+            !labels.contains(&"trim") && !labels.contains(&"body"),
+            "{labels:?}"
+        );
     }
 
     #[test]

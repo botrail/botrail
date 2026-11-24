@@ -11,6 +11,8 @@ bt.studio(scene)                          # blocks until Ctrl-C
 server = bt.studio(scene, block=False)    # or keep working in the same script
 print(server.url)
 server.stop()
+
+bt.studio(scene, view=((2.0, -2.0, 1.5), (0.0, 0.0, 0.5)), follow="part/7")   # the view stays on that part
 ```
 
 !!! note "The studio assets must be present"

@@ -130,7 +130,7 @@ pub fn bake_timeline(
             };
             let track = match found {
                 Some(track) => {
-                    let sampled: Vec<Isometry3<f64>> = sample_at
+                    let mut sampled: Vec<Isometry3<f64>> = sample_at
                         .iter()
                         .enumerate()
                         .map(|(k, &t)| {
@@ -138,6 +138,21 @@ pub fn bake_timeline(
                                 .unwrap_or(o.pose)
                         })
                         .collect();
+                    // Where it is not drawn, where it would be is nobody's
+                    // business: it waits where it was last seen (or will
+                    // first be), so the frames it is hidden for cost the
+                    // exporter nothing — a stage of a part being cut is
+                    // written for the seconds it is on screen.
+                    if !visible.is_empty() {
+                        let mut held = visible.iter().position(|v| *v).map(|k| sampled[k]);
+                        for (pose, shown) in sampled.iter_mut().zip(&visible) {
+                            match (shown, held) {
+                                (true, _) => held = Some(*pose),
+                                (false, Some(last)) => *pose = last,
+                                (false, None) => {}
+                            }
+                        }
+                    }
                     // A track that only blinks visibility never moves; a
                     // static xform keeps a hundred carve stages from each
                     // writing the whole frame grid.

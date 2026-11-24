@@ -1366,15 +1366,25 @@ impl LayerBuilder {
                 );
             }
             XformValue::Sampled(codes, poses) => {
-                let translate: sdf::TimeSampleMap = codes
-                    .iter()
-                    .zip(poses.iter())
-                    .map(|(c, x)| (*c, translate_value(x)))
+                // Only the samples that say something: the two ends of a
+                // stretch the prim rests through stand for the frames in
+                // between (USD holds a value between two equal samples),
+                // so a part that waits most of a cycle — or a display
+                // stage that is on screen for two seconds of it — writes
+                // what it does, not the whole frame grid.
+                let last = poses.len().saturating_sub(1);
+                let told: Vec<usize> = (0..poses.len())
+                    .filter(|&k| {
+                        k == 0 || k == last || poses[k] != poses[k - 1] || poses[k] != poses[k + 1]
+                    })
                     .collect();
-                let orient: sdf::TimeSampleMap = codes
+                let translate: sdf::TimeSampleMap = told
                     .iter()
-                    .zip(poses.iter())
-                    .map(|(c, x)| (*c, orient_value(x)))
+                    .filter_map(|&k| Some((*codes.get(k)?, translate_value(&poses[k]))))
+                    .collect();
+                let orient: sdf::TimeSampleMap = told
+                    .iter()
+                    .filter_map(|&k| Some((*codes.get(k)?, orient_value(&poses[k]))))
                     .collect();
                 self.attr(
                     prim,

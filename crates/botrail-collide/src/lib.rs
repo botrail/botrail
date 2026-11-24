@@ -437,13 +437,14 @@ pub fn robot_intersects(
     pose: &Isometry3<f64>,
 ) -> bool {
     let p = to_parry_pose(pose);
+    let zone = parts_world_aabb(&collider.parts, &p);
     robot
         .links
         .iter()
         .zip(link_poses)
-        .any(|(parts, link_pose)| {
-            !parts.is_empty()
-                && parts_intersect(&to_parry_pose(link_pose), parts, &p, &collider.parts)
+        .zip(&robot.link_aabbs)
+        .any(|((parts, link_pose), local)| {
+            link_in_zone(parts, local, link_pose, &collider.parts, &p, &zone)
         })
 }
 
@@ -456,16 +457,53 @@ pub fn links_intersect(
     pose: &Isometry3<f64>,
 ) -> bool {
     let p = to_parry_pose(pose);
+    let zone = parts_world_aabb(&collider.parts, &p);
     links.iter().any(|&link| {
-        let parts = &robot.links[link];
-        !parts.is_empty()
-            && parts_intersect(
-                &to_parry_pose(&link_poses[link]),
-                parts,
-                &p,
-                &collider.parts,
-            )
+        link_in_zone(
+            &robot.links[link],
+            &robot.link_aabbs[link],
+            &link_poses[link],
+            &collider.parts,
+            &p,
+            &zone,
+        )
     })
+}
+
+/// One link against a sensor's volume: its box against the volume's box
+/// first — a floor's worth of robots stands nowhere near any one sensor,
+/// and disjoint boxes prove disjoint shapes — then the shapes.
+fn link_in_zone(
+    parts: &Parts,
+    local: &Option<Aabb>,
+    link_pose: &Isometry3<f64>,
+    zone_parts: &Parts,
+    zone_pose: &Pose,
+    zone: &Option<Aabb>,
+) -> bool {
+    if parts.is_empty() {
+        return false;
+    }
+    let pose = to_parry_pose(link_pose);
+    if let (Some(local), Some(zone)) = (local, zone) {
+        if !local.transform_by(&pose).intersects(zone) {
+            return false;
+        }
+    }
+    parts_intersect(&pose, parts, zone_pose, zone_parts)
+}
+
+/// World-frame AABB enclosing every part at `pose`; `None` when there are none.
+fn parts_world_aabb(parts: &Parts, pose: &Pose) -> Option<Aabb> {
+    let mut merged: Option<Aabb> = None;
+    for (offset, shape) in parts {
+        let aabb = shape.compute_aabb(&(*pose * *offset));
+        merged = Some(match merged {
+            Some(m) => m.merged(&aabb),
+            None => aabb,
+        });
+    }
+    merged
 }
 
 /// Local-frame AABB enclosing every part; `None` when there are none.
@@ -695,11 +733,19 @@ pub struct ContactAllowance {
     /// exact test; robot-robot pairs are always exact.
     pub slack: f64,
     pairs: std::collections::HashSet<(usize, usize, usize)>,
+    /// The same declaration while the obstacle is *carried* — a part on a
+    /// machine's ejector that another machine's jaws close on, a part one
+    /// arm hands to another: keyed by the attached object's query index.
+    carried: std::collections::HashSet<(usize, usize, usize)>,
     /// Carried objects allowed to meet an obstacle — the fourth exemption
     /// mechanism, for a part being *fitted*: a screw in its hole, a cover
     /// on the face it is set down on. Keyed by the attached object's and
     /// the obstacle's query indices.
     objects: std::collections::HashMap<(usize, usize), ObjectAllowance>,
+    /// The same fitting where the obstacle is carried too — the fixture on
+    /// a machine's table that an arm sets its part down in: keyed by the
+    /// two attached objects' query indices, the smaller first.
+    carried_objects: std::collections::HashSet<(usize, usize)>,
 }
 
 /// Where a carried object may stand inside an obstacle it is otherwise
@@ -746,6 +792,16 @@ impl ContactAllowance {
         self.pairs.contains(&(robot, link, obstacle))
     }
 
+    /// Lets `link` of `robot` meet the carried object at query index
+    /// `attached`, whoever carries it: the pair a hand-over is made of.
+    pub fn allow_carried(&mut self, robot: usize, link: usize, attached: usize) {
+        self.carried.insert((robot, link, attached));
+    }
+
+    pub fn allows_carried(&self, robot: usize, link: usize, attached: usize) -> bool {
+        self.carried.contains(&(robot, link, attached))
+    }
+
     /// Lets the carried object at query index `attached` meet obstacle
     /// `obstacle` — anywhere (`None`), or only inside `window`. Windows for
     /// the same pair accumulate; an unconditional allowance wins.
@@ -779,8 +835,22 @@ impl ContactAllowance {
         }
     }
 
+    /// Lets the carried objects at query indices `a` and `b` meet,
+    /// whoever carries each: a part an arm holds and the fixture a
+    /// machine's table carries, the rests and pins it is set down on.
+    pub fn allow_carried_objects(&mut self, a: usize, b: usize) {
+        self.carried_objects.insert((a.min(b), a.max(b)));
+    }
+
+    pub fn allows_carried_objects(&self, a: usize, b: usize) -> bool {
+        self.carried_objects.contains(&(a.min(b), a.max(b)))
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.pairs.is_empty() && self.objects.is_empty()
+        self.pairs.is_empty()
+            && self.carried.is_empty()
+            && self.objects.is_empty()
+            && self.carried_objects.is_empty()
     }
 }
 
@@ -823,7 +893,7 @@ pub fn check_scene(
     }
     cross_robot_pairs(robots, inter_acm, &bp, &mut pairs);
     obstacle_pairs(robots, obstacles, attached, allowance, &bp, &mut pairs);
-    attached_robot_and_mutual_pairs(robots, attached, &bp, false, &mut pairs);
+    attached_robot_and_mutual_pairs(robots, attached, &bp, false, allowance, &mut pairs);
     pairs
 }
 
@@ -944,6 +1014,7 @@ fn attached_robot_and_mutual_pairs(
     attached: &[AttachedCollider],
     bp: &BroadPhase,
     cross_only: bool,
+    allowance: &ContactAllowance,
     pairs: &mut Vec<CollisionPair>,
 ) {
     for (k, att) in attached.iter().enumerate() {
@@ -957,6 +1028,7 @@ fn attached_robot_and_mutual_pairs(
             for (i, parts) in robot.collider.links.iter().enumerate() {
                 if parts.is_empty()
                     || (r == att.robot && att.skip_links.contains(&i))
+                    || allowance.allows_carried(r, i, k)
                     || !boxes_hit(&bp.link_aabbs[r][i], &bp.att_aabbs[k])
                 {
                     continue;
@@ -984,7 +1056,9 @@ fn attached_robot_and_mutual_pairs(
             if other.robot == att.robot && other.link == att.link {
                 continue;
             }
-            if !boxes_hit(&bp.att_aabbs[k], &bp.att_aabbs[k2]) {
+            if allowance.allows_carried_objects(k, k2)
+                || !boxes_hit(&bp.att_aabbs[k], &bp.att_aabbs[k2])
+            {
                 continue;
             }
             if parts_intersect(
@@ -1009,16 +1083,21 @@ fn attached_robot_and_mutual_pairs(
 /// [`check_scene`] computes self-collisions and every obstacle contact too
 /// — which a per-tick check that only reports cross-robot contact used to
 /// compute and throw away, and which dominates the bill the moment the
-/// scene holds a line's worth of bodywork.
+/// scene holds a line's worth of bodywork. Of `allowance` only the
+/// carried-object declarations apply ([`ContactAllowance::allow_carried`],
+/// [`ContactAllowance::allow_carried_objects`]): the jaws of one machine
+/// closing on what another still holds, a part set down in the fixture
+/// another machine's table carries.
 pub fn check_cross_robot(
     robots: &[RobotQuery<'_>],
     inter_acm: &InterRobotAcm,
     attached: &[AttachedCollider],
+    allowance: &ContactAllowance,
 ) -> Vec<CollisionPair> {
     let bp = BroadPhase::new(robots, attached);
     let mut pairs = Vec::new();
     cross_robot_pairs(robots, inter_acm, &bp, &mut pairs);
-    attached_robot_and_mutual_pairs(robots, attached, &bp, true, &mut pairs);
+    attached_robot_and_mutual_pairs(robots, attached, &bp, true, allowance, &mut pairs);
     pairs
 }
 
@@ -1457,6 +1536,105 @@ mod tests {
         );
     }
 
+    /// A hand-over: what one machine carries, another's jaws close on. The
+    /// pair is a collision between two robots until it is declared — and
+    /// then only that link is excused, in the full check and in the
+    /// cross-robot one the scan tick runs.
+    #[test]
+    fn a_declared_link_may_meet_what_another_robot_carries() {
+        let (model, collider, acm) = stack();
+        let poses_a = botrail_kin::forward_kinematics(&model, &[0.5, 0.5]).unwrap();
+        // The second stack stands 2 m off: its links are nowhere near the first.
+        let poses_b: Vec<Isometry3<f64>> = poses_a.iter().map(|p| iso(2.0, 0.0, 0.0) * p).collect();
+        let robots = [
+            RobotQuery {
+                collider: &collider,
+                link_poses: &poses_a,
+                acm: &acm,
+            },
+            RobotQuery {
+                collider: &collider,
+                link_poses: &poses_b,
+                acm: &acm,
+            },
+        ];
+        // Robot 0 holds a ball on its top link, reaching over to robot 1's
+        // top link (at x = 2, z = 1).
+        let held = ObstacleCollider::from_geometry(&Geometry::Sphere { radius: 0.05 }).unwrap();
+        let carried = || AttachedCollider {
+            robot: 0,
+            link: 2,
+            offset: iso(1.9, 0.0, 0.0),
+            collider: &held,
+            skip_links: &[2],
+        };
+        let met = vec![CollisionPair {
+            a: link(1, 2),
+            b: ColliderId::Attached(0),
+        }];
+        let strict = ContactAllowance::default();
+        let inter = InterRobotAcm::default();
+        assert_eq!(
+            check_scene(&robots, &inter, &[], &[carried()], &strict),
+            met
+        );
+        assert_eq!(
+            check_cross_robot(&robots, &inter, &[carried()], &strict),
+            met
+        );
+
+        let mut declared = ContactAllowance::default();
+        declared.allow_carried(1, 2, 0);
+        assert!(!declared.is_empty());
+        assert!(check_scene(&robots, &inter, &[], &[carried()], &declared).is_empty());
+        assert!(check_cross_robot(&robots, &inter, &[carried()], &declared).is_empty());
+
+        // Another link of the same robot is still a collision.
+        let mut other = ContactAllowance::default();
+        other.allow_carried(1, 1, 0);
+        assert_eq!(
+            check_cross_robot(&robots, &inter, &[carried()], &other),
+            met
+        );
+
+        // What the other robot carries on that link — a fixture on its
+        // table — is met by the ball too: two carried objects, and a
+        // declaration of their own.
+        let rest = ObstacleCollider::from_geometry(&Geometry::Sphere { radius: 0.05 }).unwrap();
+        let both = || {
+            [
+                carried(),
+                AttachedCollider {
+                    robot: 1,
+                    link: 2,
+                    offset: iso(-0.1, 0.0, 0.2),
+                    collider: &rest,
+                    skip_links: &[2],
+                },
+            ]
+        };
+        // The ball stands 0.2 above robot 1's top link here, where only
+        // the fixture is.
+        let lifted = || {
+            let mut pair = both();
+            pair[0].offset = iso(1.9, 0.0, 0.2);
+            pair
+        };
+        let touching = vec![CollisionPair {
+            a: ColliderId::Attached(0),
+            b: ColliderId::Attached(1),
+        }];
+        assert_eq!(
+            check_cross_robot(&robots, &inter, &lifted(), &strict),
+            touching
+        );
+        let mut fitted = ContactAllowance::default();
+        fitted.allow_carried_objects(1, 0);
+        assert!(!fitted.is_empty());
+        assert!(check_cross_robot(&robots, &inter, &lifted(), &fitted).is_empty());
+        assert!(check_scene(&robots, &inter, &[], &lifted(), &fitted).is_empty());
+    }
+
     #[test]
     fn attached_object_collides_and_follows_link() {
         let (model, collider, acm) = stack();
@@ -1797,7 +1975,7 @@ mod broadphase_tests {
             &attached,
             &ContactAllowance::default(),
         );
-        let cross = check_cross_robot(&robots, &inter, &attached);
+        let cross = check_cross_robot(&robots, &inter, &attached, &ContactAllowance::default());
 
         let robot_of = |id: &ColliderId| -> Option<usize> {
             match id {

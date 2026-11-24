@@ -166,6 +166,68 @@ body {
   margin-left: 8px;
   color: var(--muted);
 }
+/* Follow what is selected: on the chip (which then takes clicks) and on
+   the card's head. Lit while the view is on it. */
+.focus-chip.followable {
+  pointer-events: auto;
+}
+.fc-follow {
+  background: none;
+  border: none;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0 2px;
+  margin-right: 6px;
+  font-size: 12px;
+  line-height: 1;
+}
+.focus-card .fc-follow {
+  margin-right: 0;
+}
+.fc-follow:hover {
+  color: var(--text);
+}
+.fc-follow.on {
+  color: var(--accent);
+}
+
+/* What the view is staying on, and its off-switch. */
+.follow-chip {
+  position: absolute;
+  left: 10px;
+  top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px 3px 10px;
+  border-radius: 999px;
+  background: rgba(15, 17, 21, 0.75);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 11px;
+  letter-spacing: 0.03em;
+  max-width: min(60%, 520px);
+  z-index: 4;
+}
+.follow-chip .follow-mark {
+  color: var(--accent);
+}
+.follow-chip .follow-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.follow-chip button {
+  background: none;
+  border: none;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0 4px;
+  font-size: 11px;
+}
+.follow-chip button:hover {
+  color: var(--text);
+}
 
 /* --- the focus card: the chip, opened (design-studio-parts.md §4.4) --- */
 .focus-card {
@@ -2565,6 +2627,11 @@ button.danger:hover:not(:disabled) {
   flex-wrap: wrap;
   gap: 4px 12px;
   min-width: 0;
+  /* A line's forty programs are ten rows of this: three show, the rest
+     scroll — the dock never climbs over the middle of the view. */
+  max-height: 62px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .wait-program {

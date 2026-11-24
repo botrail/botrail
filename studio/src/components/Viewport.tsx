@@ -13,6 +13,7 @@ import { RopeView } from "./RopeView";
 import { RouteAidView, RouteView } from "./RouteView";
 import { RoutingOverlay } from "./RoutingOverlay";
 import { PlaybackDriver } from "./PlaybackDriver";
+import { FollowCamera } from "./FollowCamera";
 import { RobotBaseGizmo } from "./RobotBaseGizmo";
 import { RouteViaGizmo } from "./RouteViaGizmo";
 import { SceneView } from "./SceneView";
@@ -26,6 +27,7 @@ import { LidarView } from "./LidarView";
 import { CameraPass } from "./CameraPass";
 import { CameraPip } from "./CameraPip";
 import { FocusCard } from "./FocusCard";
+import { FollowChip } from "./FollowChip";
 import { HoverChip } from "./HoverChip";
 import { CameraExporter } from "./CameraExporter";
 import { Aid, CameraRigBridge } from "../three/cameraRig";
@@ -249,6 +251,8 @@ export function Viewport() {
               </>
             )}
             <PlaybackDriver />
+            {/* After the driver: it follows what this frame's poses say. */}
+            <FollowCamera />
             {!presenting && <CameraPass />}
             <CameraExporter />
           </Suspense>
@@ -256,6 +260,7 @@ export function Viewport() {
       </Canvas>
 
       <FocusCard />
+      <FollowChip />
       <HoverChip viewport={viewportEl} />
       <CameraPip />
       <SfcOverlay />

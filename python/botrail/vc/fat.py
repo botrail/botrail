@@ -843,10 +843,17 @@ def _slug(name: str) -> str:
 # -------------------------------------------------------------- the runner
 
 
+#: Where `scene.program_hosts` puts a program that is the equipment's own
+#: (`.plant()`): on no controller. The plant keeps scanning it.
+_PLANT = "<plant>"
+
+
 def _hosts_of(scene, sequences: list[str]) -> list[str]:
+    """The controllers the programs run on — what a loopback session
+    stands in for. A plant program is on none of them."""
     hosts: list[str] = []
     for _, host in scene.program_hosts(sequences):
-        if host not in hosts:
+        if host != _PLANT and host not in hosts:
             hosts.append(host)
     return hosts
 

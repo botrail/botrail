@@ -176,6 +176,51 @@ def test_generic_renames_the_roles_and_runs_the_exchange() -> None:
         bt.tending.generic(alone, plain, signals={"coolant": "vmc/M08"})
 
 
+def test_generic_works_a_machine_loaded_through_its_front_door_part_after_part() -> None:
+    """A parts washer: no side door, an automatic front door of two leaves
+    the arm comes through — and, with `cycle`, one part after another."""
+    scene = bt.Scene(bt.Robot.from_urdf(EXAMPLES / "assets" / "simple_arm.urdf"), base_position=(4.0, 0.0, 0.0))
+    washer = bt.parts.machine_tool(scene, "washer", (1.60, 2.70, 2.50), door=None, front_door=(0.70, 0.78, 0.74),
+                                   front_drive="air", chamber=1.30, table=(0.60, 0.45, 0.78), panel=None)
+    assert washer.door is None and washer.front_doors == ("washer/front_door/left", "washer/front_door/right")
+    hs = bt.tending.generic(scene, washer, cycle_s=2.0, clamp_s=0.2, cycle=True)
+    # The two leaves are one door to the handshake: its lanes are the left leaf's.
+    assert (hs.signal("door_open"), hs.signal("door_closed")) == (
+        "washer/front_door/left/open", "washer/front_door/left/closed")
+    S = bt.seq
+    sq = scene.sequence("tend")
+    for k in range(2):
+        sq.step(f"wait {k}", transition=S.signal(hs.signal("ready")))
+        sq.step(f"ask {k}", actions=[S.set_signal(hs.signal("clamp_req"))], transition=S.signal(hs.signal("clamp")))
+        sq.step(f"out {k}", actions=[S.set_signal(hs.signal("clamp_req"), False),
+                                     S.set_signal(hs.signal("exchange_done"))],
+                transition=S.signal(hs.signal("ready"), False))
+        sq.step(f"clear {k}", actions=[S.set_signal(hs.signal("exchange_done"), False)], transition=S.immediately())
+    sq.step("watch", transition=S.elapsed(1.5))
+    tl = scene.simulate_sequences(["tend", "washer"], max_duration=60.0)
+    # The machine's program starts over: two exchanges, and a third cycle
+    # under way when the cell's own program ends the bake.
+    steps = [name.removeprefix("washer/") for name, _, _ in tl.step_spans if name.startswith("washer/")]
+    once = ["machining", "finish", "open_door", "ready", "clamp", "wait_exchange", "close_door", "cycle_start"]
+    assert steps == once + once and "resume" not in steps
+    ready, running = tl.signal(hs.signal("ready")), tl.signal(hs.signal("running"))
+    assert len(ready.rising_edges()) == 2 and len(running.rising_edges()) == 3
+    # Both leaves stand open before the machine says it is ready, and both
+    # are shut again before it runs.
+    for k in range(2):
+        for lane in washer.front_open:
+            assert running.falling_edges()[k] < tl.signal(lane).rising_edges()[k] <= ready.rising_edges()[k]
+        for lane in washer.front_closed:
+            assert ready.falling_edges()[k] < tl.signal(lane).rising_edges()[k] <= running.rising_edges()[k + 1]
+    rows = {(r["program"], r["step"]): r["condition"] for r in scene.interlocks().rows}
+    assert rows[("washer", "ready")] == (
+        "(INPOS(washer/front_door/left) AND INPOS(washer/front_door/right) "
+        "AND washer/front_door/left/open AND washer/front_door/right/open)")
+    assert rows[("washer", "cycle_start")] == (
+        "((INPOS(washer/front_door/left) AND INPOS(washer/front_door/right)) "
+        "AND washer/front_door/left/closed AND washer/front_door/right/closed)")
+
+
 def test_the_guards_refuse_a_start_with_the_estop_in_or_the_front_door_open() -> None:
     scene, vmc = cell()
     hs = bt.tending.fanuc_ri2(scene, vmc, cycle_s=2.0, notice_s=0.5, clamp_s=0.2)

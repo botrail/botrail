@@ -64,9 +64,18 @@ export function xrReport() {
     panel: xrRig.panel
       ? { buttons: PANEL_ACTIONS.map((action) => ({ action, world: panelButtonWorld(action) })) }
       : null,
+    /** The colour keys' card over the panel: its lines top to bottom and
+     * where it floats (world); null while nothing shown carries a key. */
+    legend: xrRig.legend ? { lines: xrRig.legend.lines, world: meshWorld(xrRig.legend.mesh) } : null,
+    follow: s.follow,
     playback: { has: s.playback !== null, playing: s.playing, speed: s.playbackSpeed, time: s.playbackTime },
     tcp: tcpReport(),
   };
+}
+
+function meshWorld(mesh: THREE.Object3D): number[] {
+  mesh.updateWorldMatrix(true, false);
+  return new THREE.Vector3().setFromMatrixPosition(mesh.matrixWorld).toArray();
 }
 
 function gripWorld(hand: "left" | "right"): number[] | null {

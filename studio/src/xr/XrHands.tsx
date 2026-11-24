@@ -3,12 +3,13 @@ import { XRSpace, useXRInputSourceState } from "@react-three/xr";
 import type * as THREE from "three";
 
 import { type Hand, xrRig } from "./rig";
+import { XrLegend } from "./XrLegend";
 import { XrPanel } from "./XrPanel";
 import { XrPointerLabel } from "./XrPointerLabel";
 
 /**
- * What hangs on the controllers: the panel on the left grip, the pointer
- * label on the right, and for each hand an object tracking the target
+ * What hangs on the controllers: the panel on the left grip with the
+ * colour keys over it, the pointer label on the right, and for each hand an object tracking the target
  * ray (the teleport arc is thrown along it) and one tracking the grip
  * (what takes the TCP handle and the things of the cell). Explicit `<XRSpace>`s rather
  * than the controller models' objects, so they exist before any model
@@ -20,6 +21,7 @@ export function XrHands() {
     <>
       <HandSpaces hand="left">
         <XrPanel />
+        <XrLegend />
       </HandSpaces>
       <HandSpaces hand="right">
         <XrPointerLabel />

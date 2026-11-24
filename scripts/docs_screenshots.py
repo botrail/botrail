@@ -19,8 +19,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "examples" / d)
-                for d in ("assembly", "basics", "export", "home", "legged", "machining", "multi_robot", "vehicles",
-                          "welding", "commissioning/openplc_pick_cell")]
+                for d in ("assembly", "basics", "casting", "export", "home", "legged", "machining", "multi_robot",
+                          "vehicles", "welding", "commissioning/openplc_pick_cell")]
 
 import botrail as bt  # noqa: E402
 from demo import build_scene  # noqa: E402
@@ -37,6 +37,10 @@ import vf2_tending_demo  # noqa: E402
 import cover_bolting_demo  # noqa: E402
 import semi_humanoid_demo  # noqa: E402
 import simready_demo  # noqa: E402
+import diecast_cell_demo  # noqa: E402
+import case_machining_cell_demo  # noqa: E402
+import inspection_cell_demo  # noqa: E402
+import diecast_factory_demo  # noqa: E402
 
 OUT = ROOT / "docs" / "assets" / "studio"
 CHROMIUM_ARGS = ["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
@@ -164,6 +168,27 @@ def main() -> None:
             time.sleep(1.5)
             page.screenshot(path=OUT / "sequence.png")
             print("wrote sequence.png")
+            server.stop()
+
+        if want("follow"):
+            # ---- the view staying on a part: the box followed as the arm
+            # carries it, the follow chip up and the ◎ lit on the focus card ----
+            scene = build_scene()
+            name = build_cycle(scene)
+            server = bt.studio(scene, block=False, open_browser=False)
+            page.goto(server.url)
+            page.wait_for_selector("canvas")
+            time.sleep(2.0)
+            tl = scene.simulate_sequence(name)
+            page.wait_for_selector(".timeline-bands", timeout=20000)
+            t = tl.step_span("close").end + 1.2
+            page.evaluate(
+                f"(() => {{ const s = window.__STUDIO__.getState(); s.setPlaying(false); s.seek({t});"
+                f" s.selectObstacle('{BOX}'); s.setFollow('{BOX}', [1.25, -1.45, 0.85]); }})()"
+            )
+            time.sleep(2.0)
+            page.screenshot(path=OUT / "follow.png")
+            print("wrote follow.png")
             server.stop()
 
         if want("sfc"):
@@ -789,6 +814,189 @@ def main() -> None:
                 page.screenshot(path=OUT / "machine_shape.png")
                 print("wrote machine_shape.png")
                 server.stop()
+
+        if any(want(name) for name in ("die_casting", "die_casting_trim", "die_casting_deburr", "die_casting_heat")):
+            # ---- the die casting cell: the whole of it with a shot in the
+            # quench and an ingot on its way to the tower; the shot seated
+            # in the trim press; a casting's flange at the bur; the shot in
+            # the arm's chuck just off the die. The metal is drawn in the
+            # colour of its temperature, as the demo shows it. The machine
+            # is drawn as its reference model where the catalog has it (as
+            # the envelopes where it cannot be reached) ----------------------
+            cell = diecast_cell_demo.build(run=3)
+            tl = diecast_cell_demo.bake(cell)
+            scene = cell.scene
+            shots = diecast_cell_demo.temperatures(cell, tl)
+            shown = diecast_cell_demo.heat(cell, tl, shots=shots)
+            hot = shots[1]
+            (hx, hy, hz), _ = tl.object_pose(hot["in"], hot["ejected"] + 2.5)
+            spans: dict[str, list] = {}
+            for name, a, b in sorted(tl.step_spans, key=lambda span: span[1]):
+                spans.setdefault(name, []).append((a, b))
+            sx, sy, sz = cell.press["seat"]
+            bx, by, bz = diecast_cell_demo.BUR_AT
+            edge = diecast_cell_demo.EDGES[0][0]
+            views = {
+                "die_casting": (spans["extract/quench"][1][0] + 1.0,
+                                {"pos": [-9.0, -9.5, 8.0], "look": [-0.3, 1.0, 0.8]}),
+                "die_casting_trim": (spans["extract/let go"][1][0],
+                                     {"pos": [sx - 1.25, sy - 2.3, sz + 0.75], "look": [sx + 0.1, sy, sz - 0.1]}),
+                "die_casting_deburr": (sum(spans[f"deburr/deburr {edge}"][1]) / 2,
+                                       {"pos": [bx + 0.85, by + 0.95, bz + 0.6], "look": [bx + 0.08, by, bz]}),
+                "die_casting_heat": (hot["ejected"] + 2.5,
+                                     {"pos": [hx + 1.6, hy + 1.9, hz + 0.9], "look": [hx, hy, hz]}),
+            }
+            server = bt.studio(scene, block=False, open_browser=False)
+            page.goto(server.url)
+            page.wait_for_selector("canvas")
+            time.sleep(5.0)
+            scene.show_timeline(shown)
+            page.wait_for_selector(".timeline-bands", timeout=60000)
+            page.evaluate("window.__STUDIO__.getState().setPlaying(false)")
+            # The lanes folded away: eleven programs' worth would cover the cell.
+            page.get_by_role("button", name="lanes", exact=True).click()
+            for name, (t, cam) in views.items():
+                if not want(name):
+                    continue
+                page.evaluate(f"window.__STUDIO__.getState().seek({t})")
+                page.evaluate(f"window.__CAM = {cam}")
+                time.sleep(3.0)
+                page.screenshot(path=OUT / f"{name}.png")
+                print(f"wrote {name}.png")
+            server.stop()
+
+        machining = ("case_machining_cell", "case_machining_exchange", "case_machining_turnover")
+        if any(want(name) for name in machining):
+            # ---- the machining cell of the same casting: the whole of it;
+            # the double hand half round inside the first machine, the
+            # finished part in one gripper and the next casting in the
+            # other; the first operation's part turning over in the rotor.
+            # The castings are shown machined: the first off the pallet cut
+            # stage by stage, the others as each operation leaves them ------
+            cell = case_machining_cell_demo.build()
+            case_machining_cell_demo.teach(cell)
+            case_machining_cell_demo.program(cell)
+            tl = case_machining_cell_demo.bake(cell)
+            shown, _, _ = case_machining_cell_demo.cut(cell, tl)
+            scene = cell.scene
+            spans = {}
+            for name, a, b in sorted(tl.step_spans, key=lambda span: span[1]):
+                spans.setdefault(name, []).append((a, b))
+            swap = sum(spans["tend/1: a half a turn"][0]) / 2
+            bx, by, _ = cell.base
+            (ax, ay, az), _ = cell.seats["a"]
+            (fx, fy, fz), _ = cell.seats["flip"]
+            views = {
+                "case_machining_cell": (swap, {"pos": [bx - 0.4, by - 8.2, 7.2], "look": [bx, by - 0.1, 0.7]}),
+                "case_machining_exchange": (swap, {"pos": [ax - 0.60, ay - 0.50, az + 0.50],
+                                                   "look": [ax + 0.15, ay, az + 0.14]}),
+                "case_machining_turnover": (sum(spans["flip/turn over"][1]) / 2,
+                                            {"pos": [fx - 1.05, fy - 0.55, fz + 0.85], "look": [fx, fy, fz - 0.05]}),
+            }
+            server = bt.studio(scene, block=False, open_browser=False)
+            page.goto(server.url)
+            page.wait_for_selector("canvas")
+            time.sleep(5.0)
+            scene.show_timeline(shown)
+            page.wait_for_selector(".timeline-bands", timeout=180000)
+            page.evaluate("window.__STUDIO__.getState().setPlaying(false)")
+            # The lanes folded away: six programs' worth would cover the cell.
+            page.get_by_role("button", name="lanes", exact=True).click()
+            for name, (t, cam) in views.items():
+                if not want(name):
+                    continue
+                page.evaluate(f"window.__STUDIO__.getState().seek({t})")
+                page.evaluate(f"window.__CAM = {cam}")
+                time.sleep(4.0)
+                page.screenshot(path=OUT / f"{name}.png")
+                print(f"wrote {name}.png")
+            server.stop()
+
+        inspection = ("inspection_cell", "inspection_leak", "inspection_pack")
+        if any(want(name) for name in inspection):
+            # ---- the inspection and packing cell of the same part: the
+            # whole of it; one leak test fixture under test, its seal head
+            # down on the part just set there, as the arm takes the tested
+            # part off the other; a marked part going down into its bin -----
+            cell = inspection_cell_demo.build()
+            inspection_cell_demo.teach(cell)
+            inspection_cell_demo.program(cell)
+            tl = inspection_cell_demo.bake(cell)
+            scene = cell.scene
+            ordered = sorted(tl.step_spans, key=lambda span: span[1])
+
+            def at(what: str, k: int = 0) -> float:
+                found = [(a, b) for name, a, b in ordered if what in name]
+                return sum(found[k]) / 2
+
+            views = {
+                "inspection_cell": (at("leak_b/test", 1), {"pos": [-0.6, -6.4, 5.6], "look": [0.1, 0.2, 0.6]}),
+                "inspection_leak": (at("arm/in a, out b: onto the part on b", 0),
+                                    {"pos": [-1.05, -0.55, 2.0], "look": [0.05, 0.95, 0.95]}),
+                "inspection_pack": (at("into the bin, seat 4", 0), {"pos": [1.6, -2.6, 1.7], "look": [0.1, -0.9, 0.3]}),
+            }
+            server = bt.studio(scene, block=False, open_browser=False)
+            page.goto(server.url)
+            page.wait_for_selector("canvas")
+            time.sleep(5.0)
+            scene.show_timeline(tl)
+            page.wait_for_selector(".timeline-bands", timeout=180000)
+            page.evaluate("window.__STUDIO__.getState().setPlaying(false)")
+            # The lanes folded away: thirteen programs' worth would cover the cell.
+            page.get_by_role("button", name="lanes", exact=True).click()
+            for name, (t, cam) in views.items():
+                if not want(name):
+                    continue
+                page.evaluate(f"window.__STUDIO__.getState().seek({t})")
+                page.evaluate(f"window.__CAM = {cam}")
+                time.sleep(4.0)
+                page.screenshot(path=OUT / f"{name}.png")
+                print(f"wrote {name}.png")
+            server.stop()
+
+        line = ("die_casting_line", "die_casting_line_amr", "die_casting_line_dock")
+        if any(want(name) for name in line):
+            # ---- the three cells as one floor: the whole of it with the
+            # hero's pallet on its way; the second AMR setting the empty
+            # pallet in the casting cell's gate; the truck setting the
+            # first shipping pallet down on the dock -----
+            factory = diecast_factory_demo.build()
+            tl = diecast_factory_demo.bake(factory)
+            shown, _, _ = diecast_factory_demo.picture(factory, tl)
+            scene = factory.scene
+            ordered = sorted(tl.step_spans, key=lambda span: span[1])
+
+            def at(what: str, k: int = 0) -> float:
+                found = [(a, b) for name, a, b in ordered if what in name]
+                return sum(found[k]) / 2
+
+            # (Each looks a little short of its subject: forty programs' steps
+            # fill the lower third of the view.)
+            views = {
+                "die_casting_line": (150.0, {"pos": [-16.0, -31.0, 31.0], "look": [4.0, -6.5, 0.0]}),
+                "die_casting_line_amr": (at("line/amr2/lower the empty pallet"),
+                                         {"pos": [-0.8, 3.4, 4.6], "look": [2.3, 6.9, -1.0]}),
+                "die_casting_line_dock": (at("line/agf/land the full pallet"),
+                                          {"pos": [8.5, -17.5, 6.0], "look": [2.7, -12.6, -1.0]}),
+            }
+            server = bt.studio(scene, block=False, open_browser=False)
+            page.goto(server.url)
+            page.wait_for_selector("canvas")
+            time.sleep(8.0)
+            scene.show_timeline(shown)
+            page.wait_for_selector(".timeline-bands", timeout=600000)
+            page.evaluate("window.__STUDIO__.getState().setPlaying(false)")
+            # The lanes folded away: forty programs' worth would cover the floor.
+            page.get_by_role("button", name="lanes", exact=True).click()
+            for name, (t, cam) in views.items():
+                if not want(name):
+                    continue
+                page.evaluate(f"window.__STUDIO__.getState().seek({t})")
+                page.evaluate(f"window.__CAM = {cam}")
+                time.sleep(6.0)
+                page.screenshot(path=OUT / f"{name}.png")
+                print(f"wrote {name}.png")
+            server.stop()
 
         if want("tool_change"):
             # ---- the reference model's tool changer at work, from inside

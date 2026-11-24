@@ -1247,7 +1247,8 @@ impl SequenceTimeline {
     /// is busy once, not twice).
     pub fn busy_seconds(&self, name: &str) -> Option<f64> {
         let spans = crate::handshake::robot_busy(self, name)?;
-        Some(spans.iter().map(|(s, e)| e - s).sum())
+        // No move at all sums to -0.0, which a report prints as "-0.00".
+        Some(spans.iter().map(|(s, e)| e - s).sum::<f64>() + 0.0)
     }
 
     /// Fraction of the cycle `name` spent moving, 0..1.
@@ -7764,7 +7765,7 @@ impl Rollout {
             .map(|a| a.robot)
             .filter(|&r| self.robots[r].dynamic)
             .map(|r| r as u32 + 1);
-        let index = self.world.obstacles().iter().position(|o| o.name == object);
+        let index = self.world.obstacle_at(object);
         let Some(phys) = self.physics.as_mut() else {
             return;
         };
@@ -7798,7 +7799,7 @@ impl Rollout {
     /// go mid-motion flies on instead of stopping dead.
     fn physics_detach(&mut self, object: &str) {
         let dt = self.options.dt;
-        let index = self.world.obstacles().iter().position(|o| o.name == object);
+        let index = self.world.obstacle_at(object);
         let Some(phys) = self.physics.as_mut() else {
             return;
         };
@@ -8045,7 +8046,9 @@ impl Rollout {
 
         // Devices move obstacles kinematically; grasped objects are bound
         // to the robot and never advected.
-        let attached: Vec<String> = self
+        // By name, as a set: every device asks it of every obstacle it
+        // looks at, every tick.
+        let attached: std::collections::HashSet<String> = self
             .world
             .attachments()
             .iter()
@@ -8153,14 +8156,16 @@ impl Rollout {
                         .iter()
                         .enumerate()
                         .filter(|(_, obstacle)| {
+                            // Where it is first: a line's worth of
+                            // obstacles stands outside any one belt.
                             !obstacle.stopper
-                                && !attached.iter().any(|a| a == &obstacle.name)
+                                && inside_zone(zone_pose, zone_half, &obstacle.pose)
+                                && !attached.contains(&obstacle.name)
                                 // A physics-dynamic part is the engine's: the
                                 // belt reaches it through contact (P2), never
                                 // advection.
                                 && !self.dynamic_names.iter().any(|d| d == &obstacle.name)
                                 && !driven.iter().any(|d| d == &obstacle.name)
-                                && inside_zone(zone_pose, zone_half, &obstacle.pose)
                         })
                         .map(|(i, _)| i)
                         .collect();
@@ -8225,10 +8230,10 @@ impl Rollout {
                     let velocity = *axis * (step / dt);
                     let mut driven = Vec::new();
                     for name in objects.iter() {
-                        if attached.iter().any(|a| a == name) {
+                        if attached.contains(name) {
                             continue;
                         }
-                        if let Some(o) = self.world.obstacles().iter().find(|o| &o.name == name) {
+                        if let Some(o) = self.world.obstacle_named(name) {
                             let mut pose = o.pose;
                             pose.translation.vector += delta;
                             moved.push((name.clone(), pose, velocity));
@@ -8272,10 +8277,10 @@ impl Rollout {
                     let velocity = *axis * (step / dt);
                     let mut driven = Vec::new();
                     for member in car.iter().chain(cargo_objects.iter()) {
-                        if attached.iter().any(|a| a == member) {
+                        if attached.contains(member) {
                             continue;
                         }
-                        if let Some(o) = self.world.obstacles().iter().find(|o| &o.name == member) {
+                        if let Some(o) = self.world.obstacle_named(member) {
                             let mut pose = o.pose;
                             pose.translation.vector += delta;
                             moved.push((member.clone(), pose, velocity));
@@ -8307,8 +8312,20 @@ impl Rollout {
                     source,
                     ..
                 } => {
+                    let to_zone = zone_pose.inverse();
                     for obstacle in self.world.obstacles() {
-                        if attached.iter().any(|a| a == &obstacle.name) {
+                        // Where it is first: nearly nothing on the floor
+                        // is in the zone.
+                        let local = to_zone.transform_point(&nalgebra::Point3::from(
+                            obstacle.pose.translation.vector,
+                        ));
+                        if local.x.abs() > zone_half.x
+                            || local.y.abs() > zone_half.y
+                            || local.z.abs() > zone_half.z
+                        {
+                            continue;
+                        }
+                        if attached.contains(&obstacle.name) {
                             continue;
                         }
                         // A sink teleports what it captures; a physics-
@@ -8316,15 +8333,7 @@ impl Rollout {
                         if self.dynamic_names.iter().any(|d| d == &obstacle.name) {
                             continue;
                         }
-                        let local = zone_pose.inverse().transform_point(&nalgebra::Point3::from(
-                            obstacle.pose.translation.vector,
-                        ));
-                        if local.x.abs() <= zone_half.x
-                            && local.y.abs() <= zone_half.y
-                            && local.z.abs() <= zone_half.z
-                        {
-                            returned.push((*source, obstacle.name.clone()));
-                        }
+                        returned.push((*source, obstacle.name.clone()));
                     }
                 }
                 DeviceRuntime::Vehicle {
@@ -8498,9 +8507,7 @@ impl Rollout {
         for (name, pose, velocity) in &moved {
             let rest = self
                 .world
-                .obstacles()
-                .iter()
-                .find(|o| &o.name == name)
+                .obstacle_named(name)
                 .map(|o| o.pose)
                 .expect("moved obstacle exists");
             self.world
@@ -9494,11 +9501,11 @@ impl Rollout {
                             .obstacles()
                             .iter()
                             .filter(|o| {
-                                !mv.body.iter().any(|b| b == &o.name)
+                                inside_zone(&zone, half, &o.pose)
+                                    && !mv.body.iter().any(|b| b == &o.name)
                                     && self.world.attachment(&o.name).is_none()
                                     && !advected.iter().any(|n| n == &o.name)
                                     && !self.dynamic_names.iter().any(|d| d == &o.name)
-                                    && inside_zone(&zone, half, &o.pose)
                             })
                             .map(|o| o.name.clone())
                             .collect()
@@ -9559,13 +9566,7 @@ impl Rollout {
                     // other advection exclusion.
                     continue;
                 }
-                let Some(mut pose) = self
-                    .world
-                    .obstacles()
-                    .iter()
-                    .find(|o| &o.name == member)
-                    .map(|o| o.pose)
-                else {
+                let Some(mut pose) = self.world.obstacle_named(member).map(|o| o.pose) else {
                     continue;
                 };
                 for (tau0, tau1, piece) in pieces {
@@ -9744,13 +9745,7 @@ impl Rollout {
                 }
                 continue;
             }
-            let Some(pose) = self
-                .world
-                .obstacles()
-                .iter()
-                .find(|o| &o.name == name)
-                .map(|o| o.pose)
-            else {
+            let Some(pose) = self.world.obstacle_named(name).map(|o| o.pose) else {
                 continue;
             };
             let offset = body.inverse() * pose;
@@ -10171,9 +10166,7 @@ impl Rollout {
             for member in body {
                 let aboard = self
                     .world
-                    .obstacles()
-                    .iter()
-                    .find(|o| &o.name == member)
+                    .obstacle_named(member)
                     .map(|o| inside_zone(&zone, &zone_half, &o.pose))
                     .unwrap_or(true);
                 if !aboard {
@@ -10191,11 +10184,11 @@ impl Rollout {
             .obstacles()
             .iter()
             .filter(|o| {
-                !car.iter().any(|c| c == &o.name)
+                inside_zone(&zone, &zone_half, &o.pose)
+                    && !car.iter().any(|c| c == &o.name)
                     && !aboard_bodies.iter().any(|b| b == &o.name)
                     && self.world.attachment(&o.name).is_none()
                     && !self.dynamic_names.iter().any(|d| d == &o.name)
-                    && inside_zone(&zone, &zone_half, &o.pose)
             })
             .map(|o| o.name.clone())
             .collect();
@@ -10267,20 +10260,24 @@ impl Rollout {
                 sensor.watch,
                 SensorWatch::Robot | SensorWatch::Robots(_) | SensorWatch::Groups(_)
             ) {
-                for (target, (obstacle, collider)) in self
-                    .world
-                    .obstacles()
-                    .iter()
-                    .zip(self.world.obstacle_colliders.iter())
-                    .enumerate()
-                {
+                // The objects it watches, by where they are in the scene:
+                // the ones it names, or — watching everything — all of them.
+                let targets: Vec<usize> = match watch_objects {
+                    Some(names) => {
+                        let mut found: Vec<usize> = names
+                            .iter()
+                            .filter_map(|n| self.world.obstacle_at(n))
+                            .collect();
+                        found.sort_unstable();
+                        found
+                    }
+                    None => (0..self.world.obstacles().len()).collect(),
+                };
+                for target in targets {
+                    let obstacle = &self.world.obstacles()[target];
+                    let collider = &self.world.obstacle_colliders[target];
                     if !obstacle.enabled {
                         continue;
-                    }
-                    if let Some(names) = watch_objects {
-                        if !names.iter().any(|n| n == &obstacle.name) {
-                            continue;
-                        }
                     }
                     if sensor.exclude.contains(&target) {
                         continue;
@@ -10509,7 +10506,12 @@ impl Rollout {
         if self.lane_value(lane) {
             self.grasp_take(&binding)
         } else {
-            self.grasp_release(&binding)
+            self.grasp_release(&binding)?;
+            // A hand-over: what this hold let go of is taken in the same
+            // instant by a hold that stands energised within reach of it —
+            // the part is not free for the tick between, for a sink to
+            // take or a belt to carry off.
+            self.grasp_follow_tick()
         }
     }
 
@@ -11807,9 +11809,7 @@ impl Rollout {
                     };
                     let obstacle = self
                         .world
-                        .obstacles()
-                        .iter()
-                        .find(|o| &o.name == object)
+                        .obstacle_named(object)
                         .map(|o| o.pose)
                         .ok_or_else(|| err(format!("unknown obstacle `{object}`")))?;
                     let offset = self.world.link_poses_for(r)[anchor].inverse() * obstacle;
@@ -11830,12 +11830,7 @@ impl Rollout {
                 // The pose the object rested at until this instant — a
                 // freshly created track must tile [0, duration], so the
                 // pre-grasp interval becomes a Hold at this pose.
-                let rest_pose = self
-                    .world
-                    .obstacles()
-                    .iter()
-                    .find(|o| &o.name == object)
-                    .map(|o| o.pose);
+                let rest_pose = self.world.obstacle_named(object).map(|o| o.pose);
                 self.world
                     .attach_obstacle_in_group(
                         r,
@@ -11895,9 +11890,7 @@ impl Rollout {
                     .map_err(|e| err(e.to_string()))?;
                 let pose = self
                     .world
-                    .obstacles()
-                    .iter()
-                    .find(|o| &o.name == object)
+                    .obstacle_named(object)
                     .map(|o| o.pose)
                     .ok_or_else(|| err(format!("unknown obstacle `{object}`")))?;
                 let t = self.t;
@@ -16140,6 +16133,135 @@ pub(crate) mod tests {
         assert!(*t1 > approach.end);
         let x = pose.translation.x;
         assert!(x > 0.05 && x < 0.1, "the box rode back to x = {x}");
+    }
+
+    /// One hold lets go while another stands energised within reach: the
+    /// part goes from the one to the other at once. A sink round the place
+    /// — which takes whatever stands in it unheld — never has it.
+    #[test]
+    fn a_part_handed_from_one_hold_to_another_is_never_free() {
+        use crate::seq::{Device, DeviceKind};
+        let iso = |x: f64, y: f64, z: f64| {
+            nalgebra::Isometry3::from_parts(Translation3::new(x, y, z), UnitQuaternion::identity())
+        };
+        let mut scene = slider_scene();
+        let model = scene.robot().clone();
+        // A second slider facing the first across the box.
+        scene.add_robot(model, None, iso(0.2, 0.0, 0.0));
+        scene
+            .add_obstacle(
+                "box",
+                Geometry::Box {
+                    size: Vector3::new(0.04, 0.04, 0.04),
+                },
+                iso(0.1, 0.0, 0.5),
+            )
+            .unwrap();
+        scene.upsert_device(Device {
+            name: "feed".into(),
+            kind: DeviceKind::Source {
+                pool: vec!["box".into()],
+                park: iso(-3.0, 0.0, 0.5),
+                pitch: Vector3::zeros(),
+                pose: iso(0.1, 0.0, 0.5),
+                interval: 0.0,
+                running: false,
+            },
+        });
+        scene.upsert_device(Device {
+            name: "back".into(),
+            kind: DeviceKind::Sink {
+                zone_pose: iso(0.1, 0.0, 0.5),
+                zone_size: Vector3::new(0.2, 0.2, 0.2),
+                source: "feed".into(),
+            },
+        });
+        for coil in ["giver", "taker"] {
+            scene.define_signal(coil, false);
+        }
+        scene
+            .bind_grasp("giver", 0, None, None, None, Some(0.05), None)
+            .unwrap();
+        scene
+            .bind_grasp("taker", 1, None, None, None, Some(0.05), None)
+            .unwrap();
+        let set = |signal: &str, value: bool| Action::Set {
+            signal: signal.into(),
+            value,
+        };
+        scene.upsert_sequence(Sequence {
+            name: "hand over".into(),
+            steps: vec![
+                step(
+                    "hold",
+                    vec![set("giver", true)],
+                    Condition::Elapsed { seconds: 0.1 },
+                ),
+                step(
+                    "offer",
+                    vec![set("taker", true)],
+                    Condition::Elapsed { seconds: 0.1 },
+                ),
+                step(
+                    "let go",
+                    vec![set("giver", false)],
+                    Condition::Elapsed { seconds: 0.3 },
+                ),
+            ],
+        });
+        let tl = scene
+            .simulate_sequence("hand over", &RolloutOptions::default())
+            .unwrap();
+        let track = tl.objects.iter().find(|o| o.name == "box").unwrap();
+        let carriers: Vec<usize> = track
+            .spans
+            .iter()
+            .filter_map(|s| match s {
+                TrackSpan::Follow { robot, .. } => Some(*robot),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(carriers, vec![0, 1], "{:?}", track.spans);
+        assert!(
+            !track
+                .spans
+                .iter()
+                .any(|s| matches!(s, TrackSpan::Stowed { .. })),
+            "the sink had the part between the two holds: {:?}",
+            track.spans
+        );
+        // From the first hold on, it is in one hand or the other.
+        let held = track
+            .spans
+            .iter()
+            .position(|s| matches!(s, TrackSpan::Follow { .. }))
+            .unwrap();
+        assert!(
+            track.spans[held..].iter().all(|s| {
+                let (t0, t1) = s.range();
+                matches!(s, TrackSpan::Follow { .. }) || t1 - t0 < 1e-9
+            }),
+            "{:?}",
+            track.spans
+        );
+    }
+
+    /// A robot the run never moves was busy for no time at all — which a
+    /// report prints as 0.00, not as the -0.00 a sum of nothing is.
+    #[test]
+    fn a_robot_that_never_moves_was_busy_zero_seconds() {
+        let mut scene = slider_scene();
+        scene.upsert_sequence(Sequence {
+            name: "idle".into(),
+            steps: vec![step("wait", vec![], Condition::Elapsed { seconds: 0.2 })],
+        });
+        let tl = scene
+            .simulate_sequence("idle", &RolloutOptions::default())
+            .unwrap();
+        let name = tl.robots[0].name.clone();
+        let busy = tl.busy_seconds(&name).unwrap();
+        assert!(busy == 0.0 && busy.is_sign_positive(), "{busy}");
+        assert!(tl.utilization(&name).unwrap().is_sign_positive());
     }
 
     #[test]

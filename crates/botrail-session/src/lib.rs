@@ -816,14 +816,55 @@ pub fn add_display_stages(
     material: botrail_scene::Material,
     legend: Option<botrail_scene::Legend>,
 ) -> Vec<String> {
+    let stages = stages
+        .into_iter()
+        .map(|(name, geometry, collider)| ShapeStage {
+            name,
+            geometry,
+            collider,
+            material,
+            color: None,
+        })
+        .collect();
+    add_shape_stages(host, stages, pose, legend)
+}
+
+/// One stage of a display that changes: what is drawn, and how — its
+/// material, and a colour painted over its own where the colour is the
+/// point (a temperature band).
+pub struct ShapeStage {
+    pub name: String,
+    pub geometry: Geometry,
+    pub collider: botrail_scene::ObstacleCollider,
+    pub material: botrail_scene::Material,
+    pub color: Option<[f32; 3]>,
+}
+
+/// [`add_display_stages`] with each stage's own look: registers the
+/// stages as display-only obstacles at `pose` (replacing any of the same
+/// name), each under the colour key, and tells the studio once.
+pub fn add_shape_stages(
+    host: &impl SessionHost,
+    stages: Vec<ShapeStage>,
+    pose: Isometry3<f64>,
+    legend: Option<botrail_scene::Legend>,
+) -> Vec<String> {
     let names = host.with_scene(|scene| {
         stages
             .into_iter()
-            .map(|(name, geometry, collider)| {
-                let _ = scene.remove_obstacle(&name);
-                let final_name = scene.add_obstacle_with_collider(&name, geometry, pose, collider);
+            .map(|stage| {
+                let _ = scene.remove_obstacle(&stage.name);
+                let final_name = scene.add_obstacle_with_collider(
+                    &stage.name,
+                    stage.geometry,
+                    pose,
+                    stage.collider,
+                );
                 let _ = scene.set_obstacle_enabled(&final_name, false);
-                let _ = scene.set_obstacle_material(&final_name, Some(material));
+                let _ = scene.set_obstacle_material(&final_name, Some(stage.material));
+                if stage.color.is_some() {
+                    let _ = scene.set_obstacle_color(&final_name, stage.color);
+                }
                 let _ = scene.set_obstacle_legend(&final_name, legend.clone());
                 final_name
             })
@@ -898,7 +939,7 @@ pub fn timeline_msg_for_studio(
     scene: &Scene,
     timeline: &botrail_scene::rollout::SequenceTimeline,
 ) -> wire::TimelineMsg {
-    let mut msg = timeline_msg(scene, timeline);
+    let mut msg = timeline_display_msg(scene, timeline);
     if timeline
         .ropes
         .iter()
@@ -2086,7 +2127,7 @@ pub fn run_bake_stream(
             sequence: bake_label(&timeline.sequences),
             scenario: timeline.scenario.clone(),
             error: None,
-            timeline: Some(timeline_msg(scene, &timeline)),
+            timeline: Some(timeline_display_msg(scene, &timeline)),
             planning_time_ms: None,
             stream: None,
         });
@@ -2220,7 +2261,7 @@ fn bake_and_emit(
                 sequence: name.to_string(),
                 scenario: timeline.scenario.clone(),
                 error: None,
-                timeline: Some(timeline_msg(&snapshot, timeline)),
+                timeline: Some(timeline_display_msg(&snapshot, timeline)),
                 planning_time_ms: Some(*ms),
                 stream: None,
             }
@@ -2296,20 +2337,74 @@ fn export_usd_document(host: &impl SessionHost, fps: f64) -> ServerMessage {
     }
 }
 
+/// The samples a second a whole cycle is sent with: thirty, up to ten
+/// minutes of plant; fifteen up to twenty minutes; ten beyond. The
+/// studio reads between two samples, so a coarser grid plays the same
+/// picture — and a line's shift, at thirty a second, is more than a
+/// browser takes in one message.
+pub fn playback_rate(duration: f64) -> f64 {
+    if duration <= 600.0 {
+        30.0
+    } else if duration <= 1200.0 {
+        15.0
+    } else {
+        10.0
+    }
+}
+
+/// A pose as a whole cycle is sent with it: to the micron, and its turn
+/// to as fine — all a picture shows, in half the digits a pose worked
+/// out down a chain of links comes with.
+fn told(pose: PoseMsg) -> PoseMsg {
+    fn fine(v: f64) -> f64 {
+        let r = (v * 1e6).round() / 1e6;
+        // (No negative zero: it would be sent with its sign.)
+        if r == 0.0 {
+            0.0
+        } else {
+            r
+        }
+    }
+    PoseMsg {
+        position: pose.position.map(fine),
+        quaternion: pose.quaternion.map(fine),
+    }
+}
+
 /// Samples a baked timeline at ~30Hz for playback: every robot rides its
 /// embedded trajectory (link poses precomputed for URDF robots) on one
 /// shared sample grid, tracked objects get world-pose tracks derived from
-/// their spans (via each carrier's FK).
+/// their spans (via each carrier's FK). The poses are as computed — what
+/// a pass that works on the cycle reads (a rope's bake); the studio is
+/// sent [`timeline_display_msg`].
 pub fn timeline_msg(
     scene: &Scene,
     timeline: &botrail_scene::rollout::SequenceTimeline,
+) -> wire::TimelineMsg {
+    timeline_msg_at(scene, timeline, 30.0, false)
+}
+
+/// The timeline as a picture: [`timeline_msg`] at the rate its length
+/// asks for ([`playback_rate`]), its poses to the micron ([`told`]).
+pub fn timeline_display_msg(
+    scene: &Scene,
+    timeline: &botrail_scene::rollout::SequenceTimeline,
+) -> wire::TimelineMsg {
+    timeline_msg_at(scene, timeline, playback_rate(timeline.duration), true)
+}
+
+fn timeline_msg_at(
+    scene: &Scene,
+    timeline: &botrail_scene::rollout::SequenceTimeline,
+    rate: f64,
+    display: bool,
 ) -> wire::TimelineMsg {
     // All robot tracks span [0, duration], so their resample grids agree —
     // the objects' shared time base.
     let sampled: Vec<(Vec<f64>, Vec<Vec<f64>>)> = timeline
         .robots
         .iter()
-        .map(|track| track.trajectory.resample(1.0 / 30.0))
+        .map(|track| track.trajectory.resample(1.0 / rate))
         .collect();
     // A robot-less cell (a conveyor line, an AGV loop) still has objects
     // and vehicles to animate, so the clock is built from the duration at
@@ -2317,14 +2412,14 @@ pub fn timeline_msg(
     let grid: Vec<f64> = match sampled.first() {
         Some((times, _)) => times.clone(),
         None => {
-            let steps = (timeline.duration * 30.0).ceil().max(1.0) as usize;
+            let steps = (timeline.duration * rate).ceil().max(1.0) as usize;
             (0..=steps)
                 .map(|k| (k as f64 / steps as f64) * timeline.duration)
                 .collect()
         }
     };
     let rows: Vec<Vec<Vec<f64>>> = sampled.into_iter().map(|(_, rows)| rows).collect();
-    timeline_msg_on(scene, timeline, grid, rows, None)
+    timeline_msg_on(scene, timeline, grid, rows, None, display)
 }
 
 /// The window of a timeline after `from`: the tracks sampled on the
@@ -2353,7 +2448,7 @@ pub fn timeline_window_msg(
         .iter()
         .map(|track| grid.iter().map(|&t| track.trajectory.sample(t)).collect())
         .collect();
-    timeline_msg_on(scene, timeline, grid, rows, Some(from))
+    timeline_msg_on(scene, timeline, grid, rows, Some(from), false)
 }
 
 /// A cloth track's wire form: its own samples, not the playback grid's. A
@@ -2382,14 +2477,53 @@ fn cloth_track_msg(
 /// tracks that never move into a single pose; a window after `from`
 /// keeps every sample so it can be appended, and only the touches that
 /// began after `from`.
+/// The samples of a robot's track that say something: the first and the
+/// last, both ends of every stretch it stands still, and all of every
+/// move. Standing still is told against the sample the stretch began
+/// with, to a billionth of a radian (or of a metre): a trajectory
+/// resampled across a wait wobbles in its last bits, and a wobble
+/// compared sample to sample would read as a move the whole wait long.
+fn telling_samples(rows: &[Vec<f64>]) -> Vec<usize> {
+    const STILL: f64 = 1e-9;
+    let mut keep = Vec::new();
+    let Some(mut anchor) = rows.first() else {
+        return keep;
+    };
+    keep.push(0);
+    for (k, row) in rows.iter().enumerate().skip(1) {
+        let still = row.len() == anchor.len()
+            && row.iter().zip(anchor).all(|(a, b)| (a - b).abs() <= STILL);
+        if !still {
+            if keep.last() != Some(&(k - 1)) {
+                keep.push(k - 1);
+            }
+            keep.push(k);
+            anchor = row;
+        }
+    }
+    if keep.last() != Some(&(rows.len() - 1)) {
+        keep.push(rows.len() - 1);
+    }
+    keep
+}
+
 fn timeline_msg_on(
     scene: &Scene,
     timeline: &botrail_scene::rollout::SequenceTimeline,
     grid: Vec<f64>,
     rows: Vec<Vec<Vec<f64>>>,
     window: Option<f64>,
+    display: bool,
 ) -> wire::TimelineMsg {
     let collapse = window.is_none();
+    // A picture's poses go rounded ([`told`]).
+    let pose_msg = |pose: &nalgebra::Isometry3<f64>| -> PoseMsg {
+        if display {
+            told(PoseMsg::from(pose))
+        } else {
+            PoseMsg::from(pose)
+        }
+    };
     let sampled: Vec<(Vec<f64>, Vec<Vec<f64>>)> =
         rows.into_iter().map(|r| (grid.clone(), r)).collect();
     // A window's touches: those that began strictly after the previous
@@ -2413,6 +2547,8 @@ fn timeline_msg_on(
             name: track.name.clone(),
             poses: Vec::with_capacity(grid.len()),
             visible: Vec::with_capacity(grid.len()),
+            at: Vec::new(),
+            shown: Vec::new(),
         })
         .collect();
     if !object_tracks.is_empty() {
@@ -2434,7 +2570,7 @@ fn timeline_msg_on(
                 let pose =
                     botrail_scene::rollout::SequenceTimeline::object_pose(track, &all_poses, t)
                         .unwrap_or_default();
-                msg.poses.push(PoseMsg::from(&pose));
+                msg.poses.push(pose_msg(&pose));
                 msg.visible
                     .push(botrail_scene::rollout::SequenceTimeline::object_visible(
                         track, t,
@@ -2447,13 +2583,39 @@ fn timeline_msg_on(
         if msg.visible.iter().all(|v| *v) {
             msg.visible.clear();
         }
-        // A track that never moves (a carve stage, a part waiting in its
-        // magazine) collapses to a single pose — the client reads a
-        // one-pose track as constant, and a hundred stages would
-        // otherwise each ship a copy of the whole grid.
-        if collapse && msg.poses.len() > 1 && msg.poses.iter().all(|p| *p == msg.poses[0]) {
-            msg.poses.truncate(1);
+        if !collapse {
+            continue;
         }
+        // A track that never moves and is always drawn collapses to a
+        // single pose — the client reads a one-pose track as constant.
+        if msg.visible.is_empty()
+            && msg.poses.len() > 1
+            && msg.poses.iter().all(|p| *p == msg.poses[0])
+        {
+            msg.poses.truncate(1);
+            continue;
+        }
+        // Every other track goes with the samples that say something: a
+        // part that waits most of the cycle, a carve stage on screen for
+        // two seconds of it — a hundred stages would otherwise each ship
+        // a copy of the whole grid. Those samples are counted on the
+        // robots' clock, which the message carries; a cell without a
+        // robot has its clock rebuilt by the client from its densest
+        // track, so there every track stays a pose a sample.
+        if timeline.robots.is_empty() {
+            continue;
+        }
+        *msg = std::mem::replace(
+            msg,
+            wire::ObjectTrackMsg {
+                name: String::new(),
+                poses: Vec::new(),
+                visible: Vec::new(),
+                at: Vec::new(),
+                shown: Vec::new(),
+            },
+        )
+        .sparse();
     }
 
     // The vehicle frames, sampled like the object tracks — they place the
@@ -2467,7 +2629,7 @@ fn timeline_msg_on(
             poses: grid
                 .iter()
                 .map(|&t| {
-                    PoseMsg::from(
+                    pose_msg(
                         &botrail_scene::rollout::SequenceTimeline::span_pose(&track.spans, &[], t)
                             .unwrap_or_default(),
                     )
@@ -2488,6 +2650,41 @@ fn timeline_msg_on(
         .enumerate()
         .map(|(r, (track, (times, joint_positions)))| {
             let sr = &scene.robots()[r];
+            // Every robot but the first — whose samples are the clock the
+            // objects' tracks are counted on — goes with the samples that
+            // say something: all of them where it moves, one at each end
+            // of a stretch it stands still. The client interpolates
+            // between two samples, so a still stretch reads still; a
+            // line's worth of machines waits most of the time, and a pose
+            // for every link at every thirtieth of a second of that is
+            // most of what a line weighs. A robot on a moving base moves
+            // when its base does: it is told on its joints and where the
+            // base stands. (A window of a streaming bake keeps the whole
+            // lattice.)
+            let (times, joint_positions) = if collapse && r > 0 {
+                let keep = if track.base.is_none() {
+                    telling_samples(&joint_positions)
+                } else {
+                    let rows: Vec<Vec<f64>> = joint_positions
+                        .iter()
+                        .zip(&times)
+                        .map(|(q, &t)| {
+                            let base = base_at(r, t);
+                            let mut row = q.clone();
+                            row.extend(base.translation.vector.iter());
+                            row.extend(base.rotation.coords.iter());
+                            row
+                        })
+                        .collect();
+                    telling_samples(&rows)
+                };
+                (
+                    keep.iter().map(|&k| times[k]).collect(),
+                    keep.iter().map(|&k| joint_positions[k].clone()).collect(),
+                )
+            } else {
+                (times, joint_positions)
+            };
             // USD-rendered robots do FK client-side; skip precomputed poses —
             // unless a camera or lidar rides one of this robot's links,
             // which the studio can only place from sampled world poses.
@@ -2501,7 +2698,7 @@ fn timeline_msg_on(
                         botrail_kin::forward_kinematics_with_base(&sr.model, q, &base_at(r, t))
                             .expect("timeline q has robot DOF")
                             .iter()
-                            .map(PoseMsg::from)
+                            .map(&pose_msg)
                             .collect()
                     })
                     .collect()
@@ -2509,10 +2706,7 @@ fn timeline_msg_on(
             // USD robots do FK in the browser, so a moving base has to go
             // over as its own track for the studio to place them.
             let base = if track.base.is_some() {
-                times
-                    .iter()
-                    .map(|&t| PoseMsg::from(&base_at(r, t)))
-                    .collect()
+                times.iter().map(|&t| pose_msg(&base_at(r, t))).collect()
             } else {
                 Vec::new()
             };
@@ -2818,6 +3012,8 @@ fn trajectory_msg_scene(
                 // A grasped object rides the arm the whole way; nothing to
                 // hide.
                 visible: Vec::new(),
+                at: Vec::new(),
+                shown: Vec::new(),
             })
             .collect::<Vec<_>>()
     });
@@ -2941,6 +3137,48 @@ mod tests {
         assert!(chassis.poses.len() > 30, "{}", chassis.poses.len());
         let agv = &msg.vehicles[0];
         assert_eq!(agv.poses.len(), chassis.poses.len());
+        // With nothing but its tracks to count the clock by, a track stays
+        // a pose a sample even where the body stands still: here it waits
+        // a second at the far station.
+        scene.upsert_sequence(botrail_scene::seq::Sequence {
+            name: "haul_and_wait".into(),
+            steps: vec![
+                botrail_scene::seq::Step {
+                    name: "go".into(),
+                    actions: vec![botrail_scene::seq::Action::Device {
+                        device: "agv".into(),
+                        command: botrail_scene::seq::DeviceCommand::Goto {
+                            station: "b".into(),
+                        },
+                    }],
+                    transition: botrail_scene::seq::Condition::DeviceDone {
+                        device: "agv".into(),
+                    },
+                    select: Vec::new(),
+                },
+                botrail_scene::seq::Step {
+                    name: "stand".into(),
+                    actions: Vec::new(),
+                    transition: botrail_scene::seq::Condition::Elapsed { seconds: 1.0 },
+                    select: Vec::new(),
+                },
+            ],
+        });
+        let waited = scene
+            .simulate_sequence(
+                "haul_and_wait",
+                &botrail_scene::rollout::RolloutOptions::default(),
+            )
+            .unwrap();
+        let msg_waited = timeline_msg(&scene, &waited);
+        let stood = msg_waited
+            .objects
+            .iter()
+            .find(|o| o.name == "chassis")
+            .unwrap();
+        assert!(stood.at.is_empty() && stood.shown.is_empty());
+        assert_eq!(stood.poses.len(), msg_waited.vehicles[0].poses.len());
+        assert!(stood.poses.len() > chassis.poses.len() + 25);
         // The last sample is the arrival, at the duration.
         let last = chassis.poses.last().unwrap();
         assert!((last.position[0] - 2.0).abs() < 1e-3, "{:?}", last.position);
@@ -4365,10 +4603,21 @@ mod tests {
         // named after the instance...
         assert_eq!(tl.robots.len(), 1);
         assert_eq!(tl.robots[0].name, "r");
-        // ...and the grasped box rides the timeline's object track.
+        // ...and the grasped box rides the timeline's object track — as
+        // the samples that say something: it rests until it is taken, so
+        // the track is the sparse form, from the first sample to the last.
         let tracks = &tl.objects;
         assert_eq!(tracks[0].name, "box");
-        assert_eq!(tracks[0].poses.len(), tl.robots[0].trajectory.times.len());
+        let samples = tl.robots[0].trajectory.times.len();
+        assert_eq!(tracks[0].at.len(), tracks[0].poses.len());
+        assert!(tracks[0].poses.len() < samples && tracks[0].shown.is_empty());
+        assert_eq!(
+            (
+                tracks[0].at[0] as usize,
+                *tracks[0].at.last().unwrap() as usize
+            ),
+            (0, samples - 1)
+        );
         let last = tracks[0].poses.last().unwrap();
         assert!((last.position[0] - 0.1 * 0.8f64.cos()).abs() < 1e-6);
         // ...and the signal lane records the mark edge.

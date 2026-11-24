@@ -20,6 +20,13 @@
 //! the cell is planned against the cut shape (an arm grips the stock by
 //! the faces it was taught on).
 //!
+//! A part is seldom made in one setup. A pass may start from what an
+//! earlier one left ([`MachiningOptions::start`]) — the casting the
+//! deburring arm handed on, the first operation's part on the second
+//! machine — and take only the stretch of the bake this stock is on this
+//! machine for ([`MachiningOptions::window`]), out of a cycle that brings
+//! it one part after another.
+//!
 //! Units: botrail works in meters, cutrail in millimeters; the conversion
 //! happens here and in [`crate::carve`], nowhere else.
 
@@ -33,7 +40,7 @@ use cutrail::{
 };
 use nalgebra::{Isometry3, Point3, Translation3, Vector3};
 
-use crate::carve::{colored_mesh, stock_shape, CarveError, StockCarve};
+use crate::carve::{colored_mesh, starting_shape, CarveError, Skin, StockCarve};
 use crate::nc::{NcCutter, NcEvent, NcRun, NcToolBody, NcToolChange};
 use crate::rollout::SequenceTimeline;
 use crate::Scene;
@@ -65,6 +72,17 @@ pub struct MachiningOptions {
     pub stage_period: f64,
     /// And never more snapshots than this over the whole bake.
     pub max_stages: usize,
+    /// The shape the cut starts from, in the stock's frame (m), where an
+    /// earlier pass has already cut it: what that pass left
+    /// ([`StockCarve::mesh`] — its colours carry over). `None` starts from
+    /// the obstacle's own geometry. The obstacle goes on being what is
+    /// collided and gripped either way: a box may stand for a casting.
+    pub start: Option<MeshData>,
+    /// Cut only with the program runs that begin between these two times
+    /// (s) of the timeline — the stretch this stock is on this machine,
+    /// out of a bake in which the machine runs the program on one part
+    /// after another. `None` takes every run.
+    pub window: Option<(f64, f64)>,
     /// Face color of the surviving original skin (linear RGB).
     pub stock_color: [f32; 3],
     /// Face color of surfaces the cutters created (linear RGB).
@@ -80,6 +98,8 @@ impl Default for MachiningOptions {
             dt: 0.01,
             stage_period: 2.0,
             max_stages: 40,
+            start: None,
+            window: None,
             stock_color: [0.58, 0.60, 0.63],
             cut_color: [0.92, 0.94, 0.98],
         }
@@ -349,6 +369,8 @@ struct Pass<'a> {
     engine: Engine,
     initial_volume: f64,
     options: &'a MachiningOptions,
+    /// The colours of the shape the cut started from, where it had any.
+    skin: Option<Skin>,
     period: f64,
     issues: Vec<MachiningIssue>,
     lines: Vec<LineRemoval>,
@@ -403,6 +425,7 @@ impl Pass<'_> {
                 &kinds,
                 self.options.stock_color,
                 self.options.cut_color,
+                self.skin.as_ref(),
             )
         };
         self.stages.push(MachiningStage {
@@ -583,6 +606,11 @@ pub fn machine_stock(
     {
         return Err(CarveError::BadOptions);
     }
+    if let Some((from, to)) = options.window {
+        if !(from.is_finite() && to.is_finite() && to > from) {
+            return Err(CarveError::BadWindow(from, to));
+        }
+    }
     let fail = |message: String| CarveError::Cut(stock.to_string(), message);
     let (obstacle, _) = scene
         .obstacle_with_collider(stock)
@@ -636,13 +664,25 @@ pub fn machine_stock(
     }
     let engine = Engine::new(
         ManifoldKernel,
-        &[stock_shape(stock, &obstacle.geometry)?],
+        &[starting_shape(
+            stock,
+            &obstacle.geometry,
+            options.start.as_ref(),
+        )?],
         engine_options.clone(),
     )
     .map_err(|e| CarveError::Stock(stock.to_string(), e.to_string()))?;
     let initial_volume = engine.total_volume() / MM3;
+    // The runs this stock is on the machine for: all of them, or the ones
+    // that begin in the stretch that was named.
+    let cuts = |t0: f64| {
+        options
+            .window
+            .is_none_or(|(from, to)| t0 >= from - 1e-9 && t0 < to - 1e-9)
+    };
     let cutting: f64 = windows
         .iter()
+        .filter(|w| cuts(w.t0))
         .map(|w| w.run.duration().min(timeline.duration - w.t0))
         .sum();
     let mut pass = Pass {
@@ -650,6 +690,7 @@ pub fn machine_stock(
         engine,
         initial_volume,
         options,
+        skin: Skin::of(options.start.as_ref()),
         period: options
             .stage_period
             .max(cutting / options.max_stages as f64),
@@ -685,7 +726,13 @@ pub fn machine_stock(
             .engine
             .merged_mesh_with_kinds()
             .map_err(|e| fail(e.to_string()))?;
-        colored_mesh(&mesh, &kinds, options.stock_color, options.cut_color)
+        colored_mesh(
+            &mesh,
+            &kinds,
+            options.stock_color,
+            options.cut_color,
+            pass.skin.as_ref(),
+        )
     };
     let mut tools: BTreeMap<u32, (Tool, f64)> = BTreeMap::new();
     let mut tool_spans: Vec<ToolSpan> = Vec::new();
@@ -707,6 +754,24 @@ pub fn machine_stock(
                     tool: change.tool,
                 }),
         );
+
+        if !cuts(window.t0) {
+            // Another part's run: none of it reaches this stock, but what
+            // it leaves in the spindle, turning or not, is what the next
+            // run finds there.
+            for event in run.events.iter().take_while(|e| e.t <= duration + 1e-9) {
+                match event.event {
+                    NcEvent::Tool(number) => {
+                        change_tool(&mut tool_spans, number, window.t0 + event.t);
+                        in_spindle = Some(number);
+                    }
+                    NcEvent::Spindle { .. } => spinning = true,
+                    NcEvent::SpindleStop => spinning = false,
+                    NcEvent::Coolant(_) | NcEvent::Function(_) | NcEvent::End => {}
+                }
+            }
+            continue;
+        }
 
         // The fixtures, where they stand from the stock as the program
         // starts — clamped together, they stay so while it runs.
@@ -883,7 +948,13 @@ pub fn machine_stock(
             .engine
             .merged_mesh_with_kinds()
             .map_err(|e| fail(e.to_string()))?;
-        colored_mesh(&mesh, &kinds, options.stock_color, options.cut_color)
+        colored_mesh(
+            &mesh,
+            &kinds,
+            options.stock_color,
+            options.cut_color,
+            pass.skin.as_ref(),
+        )
     };
     let design = design
         .map(|(model, tolerance)| {
@@ -1269,5 +1340,152 @@ mod tests {
         let result = machined(&scene, spindle, &[], None);
         assert_eq!(result.unbodied, [1]);
         assert!(result.carve.removed_volume == 0.0 && result.stages.is_empty());
+    }
+
+    /// The pass with `options`, on the dry run of the cell's program.
+    fn machined_with(scene: &Scene, spindle: usize, options: &MachiningOptions) -> Machining {
+        let timeline = scene
+            .nc_dry_run(MACHINE, "op", "table", &["block".to_string()], None)
+            .unwrap();
+        machine_stock(scene, &timeline, "block", 0, spindle, &[], None, options).unwrap()
+    }
+
+    #[test]
+    fn a_second_operation_starts_from_what_the_first_left() {
+        // The first operation: the slot along X.
+        let (scene, spindle) = cell(end_mill(0.120), SLOT);
+        let first = machined(&scene, spindle, &[], None);
+        let along_x = 0.060 * 0.010 * 0.005;
+        assert!((first.carve.removed_volume - along_x).abs() / along_x < 0.01);
+
+        // The second: a slot across it, on a cell whose block is still the
+        // uncut box — the obstacle is what is collided, not what is cut.
+        let across = SLOT
+            .replace("X-40. Y0.", "X0. Y-30.")
+            .replace("X40. F600.", "Y30. F600.");
+        let (scene, spindle) = cell(end_mill(0.120), &across);
+        let red = [1.0, 0.0, 0.0];
+        let options = MachiningOptions {
+            start: Some(first.carve.mesh.clone()),
+            cut_color: red,
+            ..MachiningOptions::default()
+        };
+        let second = machined_with(&scene, spindle, &options);
+        // It starts with what the first left, and takes the cross slot
+        // less the 10 x 10 x 5 mm the first had already taken.
+        assert!((second.carve.initial_volume - first.carve.remaining_volume).abs() < 1e-12);
+        let expected = 0.040 * 0.010 * 0.005 - 0.010 * 0.010 * 0.005;
+        let off = (second.carve.removed_volume - expected).abs() / expected;
+        assert!(off < 0.01, "removed {:.3e}", second.carve.removed_volume);
+        // Without the start the same program cuts the whole cross slot.
+        let alone = machined_with(&scene, spindle, &MachiningOptions::default());
+        let whole = 0.040 * 0.010 * 0.005;
+        assert!((alone.carve.removed_volume - whole).abs() / whole < 0.01);
+
+        // The colours carry over: the skin, what the first operation cut
+        // (its floor, away from the crossing) and what this one cut.
+        let defaults = MachiningOptions::default();
+        let color_at = |mesh: &MeshData, x: f64, y: f64, z: f64| {
+            mesh.indices
+                .iter()
+                .zip(&mesh.face_colors)
+                .find(|(triangle, _)| {
+                    let corners: Vec<[f64; 3]> = triangle
+                        .iter()
+                        .map(|&v| mesh.vertices[v as usize])
+                        .collect();
+                    // A floor triangle (flat at `z`) whose box holds (x, y).
+                    corners.iter().all(|c| (c[2] - z).abs() < 1e-9)
+                        && (0..2).all(|axis| {
+                            let at = [x, y][axis];
+                            let lo = corners
+                                .iter()
+                                .map(|c| c[axis])
+                                .fold(f64::INFINITY, f64::min);
+                            let hi = corners
+                                .iter()
+                                .map(|c| c[axis])
+                                .fold(f64::NEG_INFINITY, f64::max);
+                            lo - 1e-9 <= at && at <= hi + 1e-9
+                        })
+                })
+                .map(|(_, color)| *color)
+        };
+        let floor = 0.030 - 0.005;
+        let part = &second.carve.mesh;
+        assert_eq!(part.face_colors.len(), part.indices.len());
+        // The first slot's floor, 20 mm along it from the crossing.
+        assert_eq!(color_at(part, 0.020, 0.0, floor), Some(defaults.cut_color));
+        // The second slot's floor, 12 mm across from the crossing.
+        assert_eq!(color_at(part, 0.0, 0.012, floor), Some(red));
+        // The block's top, in a corner neither slot reached.
+        assert_eq!(
+            color_at(part, 0.025, 0.015, 0.030),
+            Some(defaults.stock_color)
+        );
+        // What shows until the first cut is the start shape, as it came.
+        assert_eq!(second.raw.indices.len(), first.carve.mesh.indices.len());
+        assert!(second.raw.face_colors.contains(&defaults.cut_color));
+        assert!(!second.raw.face_colors.contains(&red));
+
+        // An empty start is said, not cut.
+        let empty = MachiningOptions {
+            start: Some(MeshData::new(Vec::new(), Vec::new())),
+            ..MachiningOptions::default()
+        };
+        let timeline = scene
+            .nc_dry_run(MACHINE, "op", "table", &["block".to_string()], None)
+            .unwrap();
+        assert!(matches!(
+            machine_stock(&scene, &timeline, "block", 0, spindle, &[], None, &empty),
+            Err(CarveError::Stock(name, _)) if name == "block"
+        ));
+    }
+
+    #[test]
+    fn only_the_runs_that_begin_in_the_window_cut_the_stock() {
+        let (scene, spindle) = cell(end_mill(0.120), SLOT);
+        // The dry run's one run begins at zero: a window that takes it in
+        // cuts the slot …
+        let inside = MachiningOptions {
+            window: Some((0.0, 1.0)),
+            ..MachiningOptions::default()
+        };
+        let cut = machined_with(&scene, spindle, &inside);
+        let expected = 0.060 * 0.010 * 0.005;
+        assert!((cut.carve.removed_volume - expected).abs() / expected < 0.01);
+        // … and one that begins after it leaves the stock as it was: the
+        // run was another part's. The spindle still holds what it put in.
+        let later = MachiningOptions {
+            window: Some((0.5, 100.0)),
+            ..MachiningOptions::default()
+        };
+        let untouched = machined_with(&scene, spindle, &later);
+        assert_eq!(untouched.carve.removed_volume, 0.0);
+        assert!(untouched.stages.is_empty() && untouched.cut_span.is_none());
+        assert_eq!(untouched.tools.len(), 1);
+        assert_eq!(untouched.tools[0].tool, 1);
+        assert_eq!(untouched.changes.len(), cut.changes.len());
+        // A window that ends before it begins is refused.
+        let backwards = MachiningOptions {
+            window: Some((2.0, 1.0)),
+            ..MachiningOptions::default()
+        };
+        let timeline = scene
+            .nc_dry_run(MACHINE, "op", "table", &["block".to_string()], None)
+            .unwrap();
+        assert!(matches!(
+            machine_stock(
+                &scene,
+                &timeline,
+                "block",
+                0,
+                spindle,
+                &[],
+                None,
+                &backwards
+            ),
+            Err(CarveError::BadWindow(..))
+        ));
     }
 }

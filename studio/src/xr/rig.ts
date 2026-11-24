@@ -8,7 +8,8 @@ export type Hand = "left" | "right";
  * The live XR objects the session's pieces share without React: the
  * origin group (`XrOrigin`), the head (the frame camera while presenting),
  * the launch stance a recenter returns to, each controller's ray space
- * object (`XrHands`), and the panel quad (for the automation report). Set
+ * object (`XrHands`), and the panel quad and the colour keys' card over
+ * it (for the automation report). Set
  * by the components that own them, read by `XrLocomotion`, `actions.ts`
  * and `automation.ts`; reset when the session ends.
  */
@@ -21,6 +22,9 @@ export const xrRig = {
    * handle and the things of the cell (`XrGrab`). */
   grips: { left: null, right: null } as Record<Hand, THREE.Object3D | null>,
   panel: null as THREE.Mesh | null,
+  /** The colour keys' card (`XrLegend`) and the lines it shows; null
+   * while nothing shown carries a key. */
+  legend: null as { mesh: THREE.Mesh; lines: string[] } | null,
   /** The teleport preview of the moment (for the report). */
   teleport: { hand: null as Hand | null, hit: null as number[] | null, valid: false },
   /** The glide of the moment (for the report): its velocity (world XY,

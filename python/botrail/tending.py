@@ -69,9 +69,10 @@ MANUAL = "manual"
 @dataclass
 class Handshake:
     """What a template authored: the machine program's name, the door axis
-    it drives (or `None`), the I/O node it lives on, and the signals by
-    *role* — `signal("service_req")` is the name the robot's program waits
-    on, whatever the machine is called."""
+    it drives (or `None` — also where what it drives is a front door's two
+    leaves, `MachineTool.front_doors`), the I/O node it lives on, and the
+    signals by *role* — `signal("service_req")` is the name the robot's
+    program waits on, whatever the machine is called."""
 
     machine: str
     template: str
@@ -579,6 +580,7 @@ def generic(
     signals: Optional[dict[str, str]] = None,
     part_program: Optional[str] = None,
     parts: Optional[Sequence[str]] = None,
+    cycle: bool = False,
     program: Optional[str] = None,
     node: bool = True,
 ) -> Handshake:
@@ -594,12 +596,17 @@ def generic(
     `signals` renames any role to the maker's tag (`{"ready": "vmc/M_FIN",
     ...}`) — a catalog pack's `interface.signals` slots in here — so the
     I/O list and the handshake spec carry the names the electrician reads.
-    A machine without a driven door skips the door steps. Guards: the
-    door opens only with the front door closed; the next cycle starts only
-    with the side door confirmed closed and no E-stop. `part_program`
+    A machine without a driven door skips the door steps; one whose only
+    driven door is its **front** door (`machine_tool(front_drive=)`, no
+    side door — a washer an arm loads from the front) has its two leaves
+    opened and closed in those steps instead. Guards: the side door opens
+    only with the front door closed; the next cycle starts only with the
+    door the arm came through confirmed closed and no E-stop. `part_program`
     runs an NC program on the machine's axes in place of the `cycle_s`
     timer, and `parts` names what the vise holds on a table that moves
-    (see `haas_autodoor`)."""
+    (see `haas_autodoor`). With `cycle` the machine's program starts over
+    once the next cycle is under way — part after part, for a cell that
+    keeps feeding it (the bake then ends with the cell's own program)."""
     name = machine.name
     program = program or name
     if cycle_s <= 0 or clamp_s < 0:
@@ -619,6 +626,11 @@ def generic(
     _guards(machine, roles)
     door = machine.door
     front, estop = _front_closed(machine), machine.estop
+    # The front door is the way in where it is the only one that is driven:
+    # its two leaves are one door to the handshake.
+    leaves = tuple(getattr(machine, "front_doors", ()) or ()) if door is None else ()
+    if leaves:
+        roles["door_closed"], roles["door_open"] = machine.front_closed[0], machine.front_open[0]
 
     first, free, hold = _clamped(scene, machine, parts, "generic")
     sq = scene.sequence(program)
@@ -629,6 +641,10 @@ def generic(
     if door is not None:
         sq.step("open_door", actions=[seq.move_to(door, "open")],
                 transition=seq.device_done(door))
+    elif leaves:
+        sq.step("open_door", actions=[seq.move_to(leaf, "open") for leaf in leaves],
+                transition=seq.all_of(*(seq.device_done(leaf) for leaf in leaves),
+                                      *(seq.signal(lane) for lane in machine.front_open)))
     sq.step("ready", actions=[seq.set_signal(roles["ready"])],
             transition=seq.signal(roles["clamp_req"]))
     sq.step("clamp", actions=[seq.set_signal(roles["clamp"])],
@@ -638,11 +654,17 @@ def generic(
         sq.step("close_door", actions=[seq.set_signal(roles["ready"], False), *hold,
                                        seq.move_to(door, "closed")],
                 transition=_guarded(seq.device_done(door), roles.get("door_closed"), low=[estop]))
+    elif leaves:
+        sq.step("close_door", actions=[seq.set_signal(roles["ready"], False), *hold,
+                                       *(seq.move_to(leaf, "closed") for leaf in leaves)],
+                transition=_guarded(seq.all_of(*(seq.device_done(leaf) for leaf in leaves)), *front, low=[estop]))
     else:
         sq.step("resume", actions=[seq.set_signal(roles["ready"], False), *hold],
                 transition=_guarded(seq.immediately(), low=[estop]))
     sq.step("cycle_start", actions=[seq.set_signal(roles["running"])],
             transition=seq.elapsed(1.0))
+    if cycle:
+        sq.gates(cycle=True)
     return Handshake(name, GENERIC, program, door=door,
                      node=_node(scene, name, program, node), signals=roles)
 

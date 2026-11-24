@@ -160,6 +160,66 @@ an arm is taught on the faces the block has, and nothing is re-planned
 against the shape it is cut to. The display follows the cutter in steps
 (`stage_period`, 2 s by default).
 
+## A part made in two operations
+
+A casting is faced and drilled from one side on one machine, turned over,
+and finished from the other side on a second. Two things make that one
+part: the second operation **starts from what the first left**, and each
+machine cuts the part only in the **stretch of the bake it held it for**.
+
+`shape=` is what is cut, where that is not the stock obstacle as it
+stands — what an earlier run returned, or a mesh file in the stock's own
+frame:
+
+```python
+first = bt.nc.check(scene, vf_a, "op10", stock="part", shape="as_cast.obj", design="op10.obj")
+second = bt.nc.check(scene, vf_b, "op20", stock="part", shape="op10.obj", design="design.obj")
+```
+
+Each dry run stands on its own drawing: the first against the part as the
+first operation leaves it, the second starting from that drawing — so a
+fault is found at the operation that made it. The stock obstacle is the
+casting throughout: it is what the arm grips and the cell is checked
+against, and `shape` is in its frame.
+
+In a bake that brings a machine one part after another, `window=(t0, t1)`
+takes the program runs that begin in that stretch — the time *this* part
+is clamped on *that* machine — and leaves the others to their own parts:
+
+```python
+held_a = tl.signal(hs_a.signal("clamp")).high_spans()[1]     # the second part the first machine held
+held_b = tl.signal(hs_b.signal("clamp")).high_spans()[2]
+shown, first = bt.nc.animate(scene, tl, vf_a, "part/3", shape="as_cast.obj", window=held_a)
+shown, second = bt.nc.animate(scene, shown, vf_b, "part/3", shape=first, window=held_b,
+                              design="design.obj")
+print(second.summary())      # … the part is the design within ±0.05 mm
+```
+
+The second `animate` is given the timeline the first returned: the first
+operation's part stays on screen across the cell — out of the window in
+the gripper, over the turn-over unit — and gives way to the second
+machine's stages at its first cut. The result is the part the arm really
+carried through both machines.
+
+Following every part of a cell cut by cut would be a great many
+pictures. The others are shown as each operation leaves them, with no
+cutting played:
+
+```python
+shown = scene.show_shapes(shown, "part/4", [(let_go_a, first.part), (let_go_b, second.part)])
+```
+
+[`Scene.show_shapes`][botrail.Scene.show_shapes] draws the obstacle as
+another shape from each time on — what a cut left (`Machining.part`) or a
+mesh file — riding the obstacle's own track. Like `animate`, it is
+display: the obstacle goes on being what is gripped and checked.
+
+![Two machining centres with their windows facing an arm between them, a washer behind and a belt out](../assets/studio/case_machining_cell.png)
+
+That is the cell of `examples/casting/case_machining_cell_demo.py`: a
+die-cast converter case through two Haas VF-2, a turn-over unit and a
+washer, round one arm with two grippers on its flange.
+
 ## The setup sheet
 
 [`bt.nc.setup_sheet`][botrail.nc.setup_sheet] writes the setup down, as
@@ -192,7 +252,14 @@ stock and where it sits on the table, the fixtures, the offsets as machine
 coordinates *and* as where the zero is on the stock, each pocket's tool
 against its table entry — and what the dry run says of it: the cycle, the
 travel used, what each tool removes, every issue in bold, and the first
-part against its design.
+part against its design. The stock's centre is the middle of its bounds,
+so a casting whose own origin is on a machined face reads the same way a
+block does: a zero `Z+49.850` from the centre of a casting 101.3 mm tall
+is 0.8 mm under its cast face.
+
+The sheet runs the dry run itself. Where one was already made for the
+same setup — a comparison with a design takes seconds — hand it over
+(`run=`) and it is written up as it is.
 
 ## What this is, and is not
 
@@ -210,7 +277,11 @@ part against its design.
   against the machine's own enclosure, which the axes' travel keeps it
   out of.
 * A bake that ends with the machine already on its next part cuts that
-  part as far as the bake got.
+  part as far as the bake got — unless a `window` says which part's
+  stretch is meant.
+* Comparing a part with its design grows and shrinks the whole design by
+  the tolerance: seconds for a block, ten or more for a casting of ten
+  thousand triangles.
 * A tool change is the machine's tool-to-tool time with the head at the
   top. A tool changer in the machine's picture moves within that time —
   shuttle in, carousel round, shuttle out — and is not checked against

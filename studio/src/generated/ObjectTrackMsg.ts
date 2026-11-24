@@ -12,8 +12,8 @@ export type ObjectTrackMsg = {
 name: string, 
 /**
  * One world pose per trajectory sample — or exactly one pose for a
- * track that never moves (a carve stage blinking in place), which
- * the client reads as constant.
+ * track that never moves, which the client reads as constant — or,
+ * with `at`, only the samples that say something.
  */
 poses: Array<PoseMsg>, 
 /**
@@ -21,4 +21,20 @@ poses: Array<PoseMsg>,
  * magazine, or taken off the line) and should not be drawn. Empty
  * means "always visible" — what every track was before magazines.
  */
-visible?: Array<boolean>, };
+visible?: Array<boolean>, 
+/**
+ * The sparse form of a baked track: the trajectory sample each of
+ * `poses` belongs to, rising. A sample that is not listed has the
+ * pose of the last one listed before it — nothing moved in between,
+ * or the object was not drawn there (`shown`). A part that waits most
+ * of a cycle, a stage of a part being cut that is on screen for two
+ * seconds of it, cost what they do instead of the whole grid. Empty:
+ * `poses` is per sample (or the one constant pose).
+ */
+at?: Array<number>, 
+/**
+ * With `at`, the stretches the object is drawn for, each `[first,
+ * last]` in trajectory samples; it is stowed outside them. Empty:
+ * drawn throughout. (`visible` is not sent with `at`.)
+ */
+shown?: Array<[number, number]>, };

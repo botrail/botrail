@@ -373,11 +373,17 @@ export function readColor(
   return out;
 }
 
+/** The name every authoring-aid group goes by in the scene graph: what a
+ * film shot from outside the studio (a render hook) leaves out, the way
+ * the sensor pass does from inside. */
+export const AID_NAME = "botrail-aid";
+
 /** Wraps authoring-aid content in a group the sensor pass hides. */
 export function Aid({ children }: { children: ReactNode }) {
   const prev = useRef<THREE.Object3D | null>(null);
   return (
     <group
+      name={AID_NAME}
       ref={(node) => {
         if (prev.current) cameraRig.helpers.delete(prev.current);
         if (node) cameraRig.helpers.add(node);

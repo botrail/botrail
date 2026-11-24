@@ -2018,6 +2018,14 @@ fn py_tuple(values: &[f64]) -> String {
     format!("({})", items.join(", "))
 }
 
+/// Whether a quaternion (x, y, z, w) turns nothing.
+fn is_identity_rotation(q: &[f64; 4]) -> bool {
+    q[0].abs() < 1e-12
+        && q[1].abs() < 1e-12
+        && q[2].abs() < 1e-12
+        && (q[3].abs() - 1.0).abs() < 1e-12
+}
+
 fn is_identity_pose(pose: &PoseMsg) -> bool {
     pose.position.iter().all(|v| v.abs() < 1e-12)
         && (pose.quaternion[3] - 1.0).abs() < 1e-12
@@ -2536,8 +2544,17 @@ fn generate_python_impl(project: &ProjectFile, embed_catalog: bool) -> String {
                 running,
             } => {
                 let items: Vec<String> = pool.iter().map(|n| format!("{n:?}")).collect();
+                // How a carrier stands on the line and in the magazine,
+                // where that is not upright.
+                let mut turned = String::new();
+                if !is_identity_rotation(&pose.quaternion) {
+                    turned.push_str(&format!(", quaternion={}", py_tuple(&pose.quaternion)));
+                }
+                if !is_identity_rotation(&park.quaternion) {
+                    turned.push_str(&format!(", park_quaternion={}", py_tuple(&park.quaternion)));
+                }
                 out.push_str(&format!(
-                    "scene.add_source({:?}, pool=[{}], park={}, pitch={}, position={}, interval={interval}, running={})\n",
+                    "scene.add_source({:?}, pool=[{}], park={}, pitch={}, position={}, interval={interval}, running={}{turned})\n",
                     device.name,
                     items.join(", "),
                     py_tuple(&park.position),

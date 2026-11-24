@@ -410,3 +410,32 @@ def test_the_command_line_runs_the_sheet(tmp_path: Path, capsys) -> None:
     # `export --fat` puts the sheet in the set.
     assert main(["export", str(cell), "--out", str(tmp_path / "set"), "--report", "--no-clearance", "--fat"]) == 0
     assert (tmp_path / "set" / "gate_fat.md").exists()
+
+
+def test_a_cell_with_a_plant_program_runs_its_sheet_offline() -> None:
+    """What the equipment itself does (`.plant()`: a tank filling, in
+    words) is on no controller: the loopback session stands in for the
+    controllers and leaves the plant's program to the plant."""
+    S = bt.seq
+    scene = bt.Scene()
+    scene.define_signal("pump")
+    scene.define_signal("full")
+    scene.define_word("level", 0.0)
+    tank = scene.sequence("tank")
+    tank.rung(S.signal("pump"), comment="filling").move("level", S.word("level") + 0.05)
+    tank.rung(S.word("level") >= 10.0).coil("full")
+    tank.plant()
+    fill = scene.sequence("fill")
+    fill.step("pump on", actions=[S.set_signal("pump")], transition=S.signal("full"))
+    fill.step("pump off", actions=[S.set_signal("pump", False)])
+    scene.add_io_node("plc", kind="plc", programs=["fill"])
+    assert ("tank", "<plant>") in scene.program_hosts(["tank", "fill"])
+
+    cases = [
+        bt.vc.TestCase("it fills", expect=[bt.vc.rises("full", within=2.5), bt.vc.cycle_within(3.0, program="fill")]),
+        bt.vc.TestCase("a level switch stuck low", faults=[bt.io.stuck("full", False)],
+                       expect=[bt.vc.stalls("fill", at="pump on")]),
+    ]
+    fat = bt.vc.run_fat(scene, cases, ["tank", "fill"], horizon=4.0)
+    assert fat.ok, fat.to_markdown()
+    assert "loopback over plc" in fat.to_markdown() and "<plant>" not in fat.to_markdown()

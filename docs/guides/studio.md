@@ -116,6 +116,25 @@ names it beside the cursor (`sensor · gate_curtain · KEYENCE GL-R22L`),
 through the group a prim belongs to, and never over what is already
 selected.
 
+### Following
+
+The **◎** on the chip — and on the card's head — keeps the view on what
+is selected, an obstacle or a robot, as it moves: play a cycle and the
+part stays in the middle of the picture from its feeder to its pallet,
+through hands, belts and vehicles, while the orbit and the zoom stay
+yours. The chip at the viewport's top-left says what the view is on, and
+lets go of it — the follow outlives the selection that began it, so
+something else can be looked up meanwhile.
+
+![The view staying on a box as the arm carries it: the follow chip at the top-left, the ◎ lit on the focus card](../assets/studio/follow.png)
+
+Where the thing is comes from what moves it — the baked cycle's own
+track while one is played or sought — so a part a display stands in for
+(one drawn as an operation leaves it, or in the colour of its
+temperature) is followed all the same. While it waits unseen in a
+feeder the view holds, and goes to it where it comes out. From Python,
+`bt.studio(scene, follow="part/7")` opens that way.
+
 ## Posing — TCP and JOINTS
 
 The TCP panel picks the IK link (the dropdown defaults to the model's TCP
@@ -486,7 +505,7 @@ desktop view back.
 | either grip on a door, a drawer or a rack, hold | works it: a thing on a [hinge or a slide](scene-and-obstacles.md#doors-and-drawers) — a fence door, a refrigerator door, a dishwasher rack — swings about its axis or runs along it with the hand, as far as its range goes, and stays as you leave it. To carry the appliance, take it by its body |
 | right **A** / **B** | play ⇄ pause the baked cycle / speed 1× → 2× → 4× → 8× |
 | left **X** / **Y** | recenter on the launch stance / teach the pose: a joint waypoint of the motion the MOTION panel shows (its **upright** toggle applies) |
-| the panel on the left controller | the playhead; play / pause, speed, **+ point**, recenter and exit VR under the trigger |
+| the panel on the left controller | the playhead; play / pause, speed, **+ point**, recenter and exit VR under the trigger. Where colours mean something — a film map's microns, a casting's temperature — their key stands on the panel's top edge, the card the desktop shows in its corner |
 
 WebXR needs a secure context. On the desktop `http://localhost` already is
 one (a headset emulator in the browser works as is). A **Meta Quest** on a
@@ -513,7 +532,9 @@ comfortable; a line of multi-material cartons (thousands of draw calls) is
 not yet. In VR the shadow map halves; nothing else about the picture
 changes. The TCP handle is the same object the mouse gizmo drags, so a
 pose taught in the headset lands in the same motion list as one taught at
-the desk.
+the desk. A view that [follows](#following) something at the desk leaves
+the headset alone — its wearer stands where they stand — and is on the
+thing again after the session.
 
 A thing in the hand is the move the gizmo makes: the scene, the collision
 check (what it is pushed into turns red) and every other studio on the
@@ -545,7 +566,9 @@ the command line.
 Use `view=((5.9, 4.7, 4.0), (1.25, 0.0, 0.65))` to open at a chosen
 eye position and orbit target, in world metres. This sets the initial view
 in the printed/opened browser URL; orbit controls remain interactive, and
-`server.url` remains the base endpoint.
+`server.url` remains the base endpoint. `follow="part/7"` opens with the
+view [following](#following) that obstacle or robot — the eye where `view`
+has it from its target — and rides the same URL.
 
 `port=0` picks a free port. The server binds localhost and serves the bundled
 UI; in a source checkout build it first (`./scripts/build_studio.sh`) or point

@@ -732,14 +732,88 @@ pub struct ObjectTrackMsg {
     /// Obstacle name.
     pub name: String,
     /// One world pose per trajectory sample — or exactly one pose for a
-    /// track that never moves (a carve stage blinking in place), which
-    /// the client reads as constant.
+    /// track that never moves, which the client reads as constant — or,
+    /// with `at`, only the samples that say something.
     pub poses: Vec<PoseMsg>,
     /// One flag per sample: false while the object is stowed (waiting in a
     /// magazine, or taken off the line) and should not be drawn. Empty
     /// means "always visible" — what every track was before magazines.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visible: Vec<bool>,
+    /// The sparse form of a baked track: the trajectory sample each of
+    /// `poses` belongs to, rising. A sample that is not listed has the
+    /// pose of the last one listed before it — nothing moved in between,
+    /// or the object was not drawn there (`shown`). A part that waits most
+    /// of a cycle, a stage of a part being cut that is on screen for two
+    /// seconds of it, cost what they do instead of the whole grid. Empty:
+    /// `poses` is per sample (or the one constant pose).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub at: Vec<u32>,
+    /// With `at`, the stretches the object is drawn for, each `[first,
+    /// last]` in trajectory samples; it is stowed outside them. Empty:
+    /// drawn throughout. (`visible` is not sent with `at`.)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shown: Vec<[u32; 2]>,
+}
+
+impl ObjectTrackMsg {
+    /// The same track with only the samples that say something: the ends
+    /// of every stretch the object rests through, every sample it moves
+    /// at, and nothing of what it is stowed for. A track that moves at
+    /// every sample and is always drawn stays as it is, and so does the
+    /// one-pose form of one that never moves.
+    pub fn sparse(mut self) -> ObjectTrackMsg {
+        let n = self.poses.len();
+        if n < 2 || !self.at.is_empty() {
+            return self;
+        }
+        let hides = self.visible.len() == n && self.visible.iter().any(|v| !*v);
+        let drawn = |k: usize| !hides || self.visible[k];
+        let keep: Vec<usize> = (0..n)
+            .filter(|&k| {
+                drawn(k)
+                    && (k == 0
+                        || k + 1 == n
+                        || !drawn(k - 1)
+                        || !drawn(k + 1)
+                        || self.poses[k] != self.poses[k - 1]
+                        || self.poses[k] != self.poses[k + 1])
+            })
+            .collect();
+        if !hides && keep.len() == n {
+            return self;
+        }
+        let mut shown = Vec::new();
+        if hides {
+            let mut k = 0;
+            while k < n {
+                if drawn(k) {
+                    let first = k;
+                    while k + 1 < n && drawn(k + 1) {
+                        k += 1;
+                    }
+                    shown.push([first as u32, k as u32]);
+                }
+                k += 1;
+            }
+            if shown.is_empty() {
+                // Never drawn: a stretch that holds no sample.
+                shown.push([1, 0]);
+            }
+        }
+        let (at, poses): (Vec<u32>, Vec<PoseMsg>) = if keep.is_empty() {
+            (vec![0], vec![self.poses[0].clone()])
+        } else {
+            keep.iter()
+                .map(|&k| (k as u32, self.poses[k].clone()))
+                .unzip()
+        };
+        self.at = at;
+        self.poses = poses;
+        self.shown = shown;
+        self.visible.clear();
+        self
+    }
 }
 
 /// Vertex positions of one simulated cloth (a garment folded by the
@@ -5553,5 +5627,82 @@ mod tests {
         };
         let iso: nalgebra::Isometry3<f64> = (&zero).into();
         assert_eq!(iso.rotation, nalgebra::UnitQuaternion::identity());
+    }
+
+    /// A track on the grid, the object at `x` at each sample.
+    fn track(xs: &[f64], visible: &[bool]) -> ObjectTrackMsg {
+        ObjectTrackMsg {
+            name: "part".into(),
+            poses: xs
+                .iter()
+                .map(|&x| PoseMsg {
+                    position: [x, 0.0, 0.0],
+                    quaternion: [0.0, 0.0, 0.0, 1.0],
+                })
+                .collect(),
+            visible: visible.to_vec(),
+            at: Vec::new(),
+            shown: Vec::new(),
+        }
+    }
+
+    /// What a client reads back from a sparse track at sample `k`: the
+    /// pose of the last sample listed at or before it, and whether the
+    /// object is drawn there.
+    fn read(track: &ObjectTrackMsg, k: u32) -> (f64, bool) {
+        let i = track.at.partition_point(|&at| at <= k).max(1) - 1;
+        let shown = track.shown.is_empty() || track.shown.iter().any(|&[a, b]| a <= k && k <= b);
+        (track.poses[i].position[0], shown)
+    }
+
+    #[test]
+    fn a_sparse_track_keeps_the_samples_that_say_something() {
+        // Rests, moves for three samples, rests again: the ends of each
+        // rest and every sample of the move.
+        let xs = [0.0, 0.0, 0.0, 0.0, 0.1, 0.2, 0.3, 0.3, 0.3, 0.3];
+        let sparse = track(&xs, &[]).sparse();
+        assert_eq!(sparse.at, vec![0, 3, 4, 5, 6, 9]);
+        assert!(sparse.shown.is_empty() && sparse.visible.is_empty());
+        for (k, &x) in xs.iter().enumerate() {
+            assert_eq!(read(&sparse, k as u32), (x, true), "sample {k}");
+        }
+        // Made sparse once, it stays as it is.
+        assert_eq!(sparse.clone().sparse(), sparse);
+
+        // Stowed for a stretch: nothing of it is sent, and the stretches it
+        // is drawn for are said — it reads as it did where it is drawn.
+        let shown = [
+            true, true, false, false, false, false, true, true, true, true,
+        ];
+        let xs = [0.0, 0.0, 5.0, 5.0, 5.0, 5.0, 0.3, 0.3, 0.3, 0.4];
+        let sparse = track(&xs, &shown).sparse();
+        assert_eq!(sparse.at, vec![0, 1, 6, 8, 9]);
+        assert_eq!(sparse.shown, vec![[0, 1], [6, 9]]);
+        assert!(sparse.visible.is_empty());
+        for (k, (&x, &drawn)) in xs.iter().zip(&shown).enumerate() {
+            let (pose, is_drawn) = read(&sparse, k as u32);
+            assert_eq!(is_drawn, drawn, "sample {k}");
+            if drawn {
+                assert_eq!(pose, x, "sample {k}");
+            }
+        }
+
+        // Never drawn: one pose, and a stretch that holds no sample.
+        let never = track(&[1.0, 2.0, 3.0], &[false, false, false]).sparse();
+        assert_eq!((never.at.clone(), never.poses.len()), (vec![0], 1));
+        assert_eq!(never.shown, vec![[1, 0]]);
+        assert!((0..3).all(|k| !read(&never, k).1));
+
+        // Moving at every sample and always drawn, there is nothing to
+        // leave out: the per-sample form stands. So does the one pose of a
+        // track that never moves.
+        let moving = track(&[0.0, 0.1, 0.2, 0.3], &[]);
+        assert_eq!(moving.clone().sparse(), moving);
+        let constant = track(&[0.7], &[]);
+        assert_eq!(constant.clone().sparse(), constant);
+        // All flags up is "always drawn": no stretches are said.
+        let flagged = track(&[0.0, 0.0, 0.0, 0.2], &[true; 4]).sparse();
+        assert_eq!(flagged.at, vec![0, 2, 3]);
+        assert!(flagged.shown.is_empty() && flagged.visible.is_empty());
     }
 }

@@ -1213,6 +1213,7 @@ dependencies = [
  "dashu-int",
  "dashu-ratio",
  "num-traits",
+ "rayon",
  "rustc-hash",
 ]
 

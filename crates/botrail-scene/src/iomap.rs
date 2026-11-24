@@ -987,7 +987,8 @@ impl Scene {
     /// controller — or, for a machine tool's axes, whichever host runs
     /// their program (the CNC is that program's host and the axes' drive).
     pub fn is_own_controller(&self, robot: usize, host: &str) -> bool {
-        self.is_nc_machine(robot) || self.io.robot_controller_host(&self.robots[robot].name) == host
+        self.is_machine_mechanism(robot)
+            || self.io.robot_controller_host(&self.robots[robot].name) == host
     }
 
     /// Replaces the whole assignment layer (project load). Every binding
@@ -2244,8 +2245,8 @@ pub fn derive(scene: &Scene, sequences: Option<&[&str]>) -> Result<IoDerivation,
             if u.host == ctrl {
                 continue; // the robot's own controller runs the program: no wire
             }
-            if scene.is_nc_machine(*robot) {
-                // A machine tool's axes are driven by the machine's own
+            if scene.is_machine_mechanism(*robot) {
+                // A machine's mechanism is driven by the machine's own
                 // control, which is where its program runs: no wire.
                 continue;
             }

@@ -43,6 +43,7 @@ export function PlaybackDriver() {
     // While a camera export runs, the exporter owns the frame stepping.
     if (s.camExport || !s.playing || !s.playback) {
       wasPlaying.current = false;
+      playbackRig.now = null;
       return;
     }
     const tracks = s.playback;
@@ -85,10 +86,12 @@ export function PlaybackDriver() {
         s.setPlayback(tracks.duration, end);
         s.setPlaying(false);
         wasPlaying.current = false;
+        playbackRig.now = null;
         return;
       }
     }
     clock.current = t;
+    playbackRig.now = t;
     const sample = samplePlayback(tracks, t);
     applySample(sample);
     updateFlashes(s, sample, t);

@@ -28,6 +28,44 @@ test("USD transform recordings move the arm and vehicle visuals without joint sa
   }
 });
 
+test("a sparse track plays as the per-sample one it was cut from", () => {
+  // Ten samples a second for a second. A part waits (samples 0..3), is
+  // carried (4..6: x 1, 2, 3) and waits again; a stage of it is drawn
+  // only while it is carried, riding along.
+  const times = Array.from({ length: 11 }, (_, k) => k / 10);
+  const xs = [0, 0, 0, 0, 1, 2, 3, 3, 3, 3, 3];
+  const timeline = (objects) => tracksFromTimeline({
+    duration: 1,
+    robots: [{ name: "arm", trajectory: { duration: 1, times, joint_positions: times.map(() => [0]) } }],
+    objects,
+  });
+  const dense = timeline([
+    { name: "part", poses: xs.map(pose) },
+    { name: "stage", poses: xs.map(pose), visible: xs.map((_, k) => k >= 4 && k <= 6) },
+  ]);
+  const sparse = timeline([
+    // The ends of each rest and every sample it moves at.
+    { name: "part", poses: [0, 0, 1, 2, 3, 3].map(pose), at: [0, 3, 4, 5, 6, 10] },
+    // Only what it is drawn for.
+    { name: "stage", poses: [1, 2, 3].map(pose), at: [4, 5, 6], shown: [[4, 6]] },
+  ]);
+  for (let t = 0; t <= 1.0001; t += 0.025) {
+    const a = samplePlayback(dense, t);
+    const b = samplePlayback(sparse, t);
+    assert.deepEqual([...b.stowed], [...a.stowed], `stowed at ${t}`);
+    assert.ok(Math.abs(a.objects.part.position[0] - b.objects.part.position[0]) < 1e-12, `part at ${t}`);
+    // Where it is not drawn, where it would be is nobody's business.
+    if (!a.stowed.has("stage")) {
+      assert.ok(Math.abs(a.objects.stage.position[0] - b.objects.stage.position[0]) < 1e-12, `stage at ${t}`);
+    }
+  }
+  assert.ok(samplePlayback(sparse, 0.2).stowed.has("stage"));
+  assert.ok(!samplePlayback(sparse, 0.5).stowed.has("stage"));
+  // One that is never drawn: a stretch that holds no sample.
+  const never = timeline([{ name: "ghost", poses: [pose(0)], at: [0], shown: [[1, 0]] }]);
+  assert.ok(samplePlayback(never, 0.5).stowed.has("ghost"));
+});
+
 test("joint-state recordings still interpolate joints and the moving base", () => {
   const tracks = tracksFromTimeline({
     duration: 2,

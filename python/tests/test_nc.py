@@ -21,7 +21,10 @@ two more joints of the mechanism that the control works at each tool
 change, and a tool that is not in the spindle rides its pocket.
 """
 
+import json
 import math
+import re
+from bisect import bisect_right
 from pathlib import Path
 
 import botrail as bt
@@ -798,6 +801,14 @@ def test_the_setup_sheet_is_the_cell_written_down() -> None:
     assert "- **op10 line 16: the cutter meets `part` at rapid (T2, " in sheet
     # Without a stock it is the tables and the timing.
     assert "- Not cut: no stock was named." in bt.nc.setup_sheet(scene, "vf2/axes", "op10")
+    # A dry run already made is written up as it is, not run again — and
+    # only for the setup it was made of.
+    made = bt.nc.check(scene, vf2, "op10", stock="part", fixtures=["vf2/bed"])
+    assert bt.nc.setup_sheet(scene, vf2, "op10", stock="part", fixtures=["vf2/bed"], run=made) == (
+        bt.nc.setup_sheet(scene, vf2, "op10", stock="part", fixtures=["vf2/bed"]))
+    bt.nc.program(scene, "op20", PROGRAM)
+    with pytest.raises(ValueError, match="the run given is 'op10' on 'vf2/axes', not 'op20' on 'vf2/axes'"):
+        bt.nc.setup_sheet(scene, vf2, "op20", stock="part", run=made)
 
 
 
@@ -1104,3 +1115,243 @@ def test_the_two_doors_are_never_open_together() -> None:
     scene, vf2, _ = front_cell()
     with pytest.raises(ValueError, match="M80/M81 are the side door's codes here"):
         bt.tending.haas_mfin(scene, vf2, "cell", parts=["part"], door_codes=(80, 81))
+
+
+# ------------------------------------------------ one part, two stretches
+# The same program with a call between the pass and the holes — the cell
+# looks at the part there. To the bake it is two runs of the program on
+# one clamping; to the cut, two stretches that are taken apart and handed
+# from one to the next, the way two machines hand a part on.
+TWO_STAGE = CELL_PROGRAM.replace(
+    "N100 M5\n", "N100 M5\nN102 G53 G0 Z0.\nN104 G53 G0 X-762. Y-160.5\nN105 M21\n")
+
+
+def two_stage():
+    """`tended` on the two-stage program, baked with a cell that answers
+    both calls: the scene, the machine, the timeline, and the stretches
+    the pass and the holes are run in."""
+    scene, vf2, hs = tended(TWO_STAGE)
+    S = bt.seq
+    call, fin = hs.signal("m21"), hs.signal("m_fin")
+    sq = scene.sequence("cell")
+    sq.step("safe", actions=[S.set_signal(hs.signal("cell_safe"))], transition=S.signal(call))
+    for k, then in ((1, S.signal(call)), (2, S.signal(hs.signal("door_closed")))):
+        sq.step(f"look {k}", transition=S.elapsed(1.0))
+        sq.step(f"fin {k}", actions=[S.set_signal(fin)], transition=S.signal(call, False))
+        sq.step(f"clear {k}", actions=[S.set_signal(fin, False)], transition=then)
+    tl = scene.simulate_sequences(["cell", hs.program], max_duration=120.0)
+    face, holes = ((start, end) for name, start, end in tl.step_spans
+                   if name in ("vf2/N30-N104", "vf2/N110-N200") and end > start)
+    return scene, vf2, tl, face, holes
+
+
+def test_a_window_takes_one_stretch_of_a_bake_and_a_shape_hands_the_part_on(tmp_path: Path) -> None:
+    scene, vf2, tl, face, holes = two_stage()
+    whole = bt.nc.cut(tl, vf2, "part")
+    assert whole.removed_volume == pytest.approx(PASS + 2 * HOLE, rel=0.01)
+    # The first stretch alone: the pass and nothing of the holes, though
+    # the drill turns later in the same bake.
+    first = bt.nc.cut(tl, vf2, "part", window=face)
+    assert [(line, tool) for _, line, tool, _ in first.lines] == [(10, 1)]
+    assert first.removed_volume == pytest.approx(PASS, rel=0.01)
+    assert face[0] < first.cut_span[0] < first.cut_span[1] < face[1]
+    # The second, from what the first left: the holes from the pass's
+    # floor — and the two add up to the part the whole bake makes.
+    second = bt.nc.cut(tl, vf2, "part", shape=first, window=holes)
+    assert [(line, tool) for _, line, tool, _ in second.lines] == [(20, 2), (21, 2)]
+    assert second.initial_volume == pytest.approx(first.remaining_volume, rel=1e-12)
+    assert second.removed_volume == pytest.approx(2 * HOLE, rel=0.01)
+    assert second.remaining_volume == pytest.approx(whole.remaining_volume, rel=1e-9)
+    assert holes[0] < second.cut_span[0] < second.cut_span[1] < holes[1]
+    # Not handed on, the second stretch drills the block as it stood:
+    # half a millimetre more of each hole.
+    alone = bt.nc.cut(tl, vf2, "part", window=holes)
+    assert alone.removed_volume == pytest.approx(2 * math.pi * 0.0025 ** 2 * 0.006, rel=0.01)
+    # A shape is also a mesh file in the stock's frame: the drawing of
+    # what the operation before leaves.
+    first.part.save_obj(tmp_path / "faced.obj")
+    drawn = bt.nc.cut(tl, vf2, "part", shape=tmp_path / "faced.obj", window=holes)
+    assert drawn.removed_volume == pytest.approx(second.removed_volume, rel=1e-6)
+    # … and a dry run starts from it the same way: the pass finds nothing.
+    dry = bt.nc.check(scene, vf2, "cell", stock="part", shape=first).machining
+    assert dry.by_tool() == pytest.approx({2: 2 * HOLE}, rel=0.01)
+    with pytest.raises(ValueError, match="a shape are checked against a `stock`"):
+        bt.nc.check(scene, vf2, "cell", shape=first)
+    # A stretch no run begins in cuts nothing; what is not a stretch is refused.
+    idle = bt.nc.cut(tl, vf2, "part", window=(face[1] + 0.2, holes[0] - 0.2))
+    assert (idle.removed_volume, idle.cut_span, idle.ok) == (0.0, None, True)
+    with pytest.raises(ValueError, match=r"the window \(6 s to 2 s\) is not a stretch of time"):
+        bt.nc.cut(tl, vf2, "part", window=(6.0, 2.0))
+
+
+def test_two_stretches_are_shown_as_the_one_part_being_made() -> None:
+    scene, vf2, tl, face, holes = two_stage()
+    shown, first = bt.nc.animate(scene, tl, vf2, "part", window=face, stage_period=1.0)
+    faced = [name for name in scene.obstacle_names if name.startswith("part_cut/")]
+    tools = [name for name in scene.obstacle_names if name.startswith("vf2/axes/tool/")]
+    shown, second = bt.nc.animate(scene, shown, vf2, "part", shape=first, window=holes, stage_period=1.0)
+    stages = [name for name in scene.obstacle_names if name.startswith("part_cut/")]
+    # One raw block, the first stretch's stages, the second's numbered on
+    # from them — and the tools the machine already shows, not a second set.
+    assert stages[:len(faced)] == faced and len(stages) > len(faced) > 2
+    assert stages == ["part_cut/raw", *(f"part_cut/s{k:03}" for k in range(len(stages) - 1))]
+    assert [name for name in scene.obstacle_names if name.startswith("vf2/axes/tool/")] == tools
+    assert second.remaining_volume == pytest.approx(bt.nc.cut(tl, vf2, "part").remaining_volume, rel=1e-9)
+    # The faced part stands from the pass to the drill's first cut, and
+    # gives way to the second stretch's stages there.
+    a, b = first.cut_span[1], second.cut_span[0]
+    assert shown.object_visible(faced[-1], (a + b) / 2) and shown.object_visible(faced[-1], b - 0.1)
+    assert not shown.object_visible(faced[-1], b + 0.1) and shown.object_visible(stages[len(faced)], b + 0.1)
+    assert shown.object_visible(stages[-1], shown.duration)
+    # At any time the part is drawn once, where the block is.
+    for t in (0.0, first.cut_span[0] + 0.5, a + 0.5, b + 0.5, second.cut_span[1] + 0.5, shown.duration):
+        drawn = [name for name in stages if shown.object_visible(name, t)]
+        assert len(drawn) == 1, (t, drawn)
+        assert shown.object_pose(drawn[0], t)[0] == pytest.approx(shown.object_pose("part", t)[0], abs=1e-9)
+    assert shown.duration == tl.duration
+
+
+def test_a_part_is_shown_as_each_operation_leaves_it_without_the_cutting(tmp_path: Path) -> None:
+    """The many parts of a cell beside the one that is followed cut by
+    cut: each is drawn as the shape an operation leaves, from the moment
+    the machine lets go of it."""
+    scene, vf2, tl, face, holes = two_stage()
+    first = bt.nc.cut(tl, vf2, "part", window=face)
+    second = bt.nc.cut(tl, vf2, "part", shape=first, window=holes)
+    first.part.save_obj(tmp_path / "faced.obj")
+    names = list(scene.obstacle_names)
+    # What a cut left, or a mesh file: the same picture either way.
+    shown = scene.show_shapes(tl, "part", [(face[1], tmp_path / "faced.obj"), (holes[1], second.part)])
+    made = [name for name in scene.obstacle_names if name not in names]
+    assert made == ["part_cut/raw", "part_cut/m000", "part_cut/m001"]
+    assert not scene.obstacle_visible("part") and scene.obstacle_enabled("part")
+    assert not any(scene.obstacle_enabled(name) for name in made)
+    for t, drawn in ((0.0, "part_cut/raw"), (face[1] - 0.1, "part_cut/raw"), (face[1] + 0.1, "part_cut/m000"),
+                     (holes[1] - 0.1, "part_cut/m000"), (holes[1] + 0.1, "part_cut/m001"),
+                     (shown.duration, "part_cut/m001")):
+        assert [name for name in made if shown.object_visible(name, t)] == [drawn], t
+        assert shown.object_pose(drawn, t)[0] == pytest.approx(shown.object_pose("part", t)[0], abs=1e-9)
+    # Nothing the cell verifies has changed.
+    assert shown.duration == tl.duration and float(shown.min_clearance()) == pytest.approx(float(tl.min_clearance()))
+    # A shape from the start leaves no raw block to show; more shapes on a
+    # part already shown take over from them, numbered on.
+    again = scene.show_shapes(shown, "part", [(holes[1] + 1.0, first.part)])
+    assert [name for name in scene.obstacle_names if name not in names] == [*made, "part_cut/m002"]
+    assert again.object_visible("part_cut/m002", again.duration)
+    assert not again.object_visible("part_cut/m001", again.duration)
+    assert again.object_visible("part_cut/m001", holes[1] + 0.5)
+    fresh, _, _ = tended(TWO_STAGE)
+    fresh.sequence("idle").step("wait", transition=bt.seq.elapsed(1.0))
+    still = fresh.simulate_sequences(["idle"], max_duration=5.0)
+    fresh.show_shapes(still, "part", [(0.0, tmp_path / "faced.obj")])
+    assert [name for name in fresh.obstacle_names if name.startswith("part_cut/")] == ["part_cut/m000"]
+    # What is not a list of rising times and shapes is refused.
+    with pytest.raises(ValueError, match="give at least one"):
+        scene.show_shapes(tl, "part", [])
+    with pytest.raises(ValueError, match="non-negative and rising"):
+        scene.show_shapes(tl, "part", [(5.0, first.part), (5.0, second.part)])
+    with pytest.raises(ValueError, match="unknown obstacle `nope`"):
+        scene.show_shapes(tl, "nope", [(1.0, first.part)])
+    with pytest.raises(TypeError, match="a StockCarve\\) or a mesh file"):
+        scene.show_shapes(tl, "part", [(1.0, 3.5)])
+
+
+def test_a_part_is_shown_in_a_colour_that_means_something(tmp_path: Path) -> None:
+    """A stage may be the target's own shape in another colour — what it
+    is at, not what it is: a casting by its temperature — under a key the
+    colours are read against, and back as it is."""
+    scene, vf2, tl, face, holes = two_stage()
+    names = list(scene.obstacle_names)
+    hot, warm = (0.8, 0.05, 0.02), (0.9, 0.6, 0.05)
+    key = ("temperature [°C]", [(hot, "over 300"), (warm, "100 – 300")])
+    shown = scene.show_shapes(tl, "part", [(1.0, None, hot), (2.5, None, warm), (4.0, None, None)], legend=key)
+    made = [name for name in scene.obstacle_names if name not in names]
+    assert made == ["part_cut/raw", "part_cut/m000", "part_cut/m001", "part_cut/m002"]
+    # Each is the part's own shape, out of collision, in the colour said — the last and the first in its own.
+    assert [scene.obstacle_color(name) for name in made] == [None, pytest.approx(hot), pytest.approx(warm), None]
+    assert not any(scene.obstacle_enabled(name) for name in made) and not scene.obstacle_visible("part")
+    for t, drawn in ((0.5, "part_cut/raw"), (1.5, "part_cut/m000"), (3.0, "part_cut/m001"), (shown.duration, "part_cut/m002")):
+        assert [name for name in made if shown.object_visible(name, t)] == [drawn], t
+        assert shown.object_pose(drawn, t)[0] == pytest.approx(shown.object_pose("part", t)[0], abs=1e-9)
+    # What an operation leaves takes over from the colours, as from any earlier picture of the part.
+    first = bt.nc.cut(tl, vf2, "part", window=face)
+    again = scene.show_shapes(shown, "part", [(face[1], first.part)])
+    assert again.object_visible("part_cut/m003", again.duration) and not again.object_visible("part_cut/m002", again.duration)
+    assert scene.obstacle_color("part_cut/m003") is None
+    # The colours are written into the USD as each stage's own.
+    out = tmp_path / "hot.usda"
+    shown.export_usd(out, fps=10)
+    text = out.read_text()
+
+    def written(stage: str) -> list[float]:
+        prim = text[text.index(f'"{stage}"'):]
+        values = prim[prim.index("primvars:displayColor = [(") + 26:].split(")")[0]
+        return [float(v) for v in values.split(",")]
+
+    assert written("m000") == pytest.approx(hot, abs=1e-6) and written("m001") == pytest.approx(warm, abs=1e-6)
+    assert written("m002") == pytest.approx(written("raw"))
+    # A stage is a time and a shape, with or without a colour.
+    with pytest.raises(TypeError, match=r"a stage is \(time, shape\) or \(time, shape, \(r, g, b\)\)"):
+        scene.show_shapes(tl, "part", [(1.0, None, hot, "extra")])
+    with pytest.raises(TypeError, match=r"a stage is \(time, shape\)"):
+        scene.show_shapes(tl, "part", [(1.0, None, "red")])
+
+
+def test_a_staged_display_costs_what_it_shows(tmp_path: Path) -> None:
+    """A part being cut is many pictures, each on screen for a moment of
+    the cycle: on the wire to the studio and in the USD each is the
+    stretch it is shown for, not the whole timeline over again."""
+    scene, vf2, tl, face, holes = two_stage()
+    shown, first = bt.nc.animate(scene, tl, vf2, "part", window=face, stage_period=1.0)
+    shown, _ = bt.nc.animate(scene, shown, vf2, "part", shape=first, window=holes, stage_period=1.0)
+    message = json.loads(shown._wire_json())
+    times = message["robots"][0]["trajectory"]["times"]
+    tracks = {track["name"]: track for track in message["objects"]}
+    stages = [name for name in tracks if name.startswith("part_cut/")]
+    assert len(stages) > 6 and len(times) > 1000
+    for name in stages:
+        track = tracks[name]
+        # The samples that say something, by their place on the grid, and
+        # the one stretch the stage is drawn for — no flag per sample.
+        assert len(track["at"]) == len(track["poses"]) and track["at"] == sorted(set(track["at"]))
+        assert "visible" not in track and len(track["shown"]) == 1
+        first_shown, last_shown = track["shown"][0]
+        assert first_shown <= track["at"][0] or name == "part_cut/raw"
+        assert track["at"][-1] <= last_shown
+    # All the stages together are sent in fewer poses than one of them
+    # would be on the grid.
+    assert sum(len(tracks[name]["poses"]) for name in stages) < len(times) / 2
+    # Read back the way the studio reads it — a sample that is not listed
+    # has the pose of the last one listed before it — it is the timeline,
+    # to the micron a picture is sent with.
+    for name in stages:
+        track = tracks[name]
+        for k in range(0, len(times), 7):
+            (a, b), t = track["shown"][0], times[k]
+            assert (a <= k <= b) == shown.object_visible(name, t), (name, k)
+            if a <= k <= b:
+                pose = track["poses"][max(bisect_right(track["at"], k) - 1, 0)]
+                assert pose["position"] == pytest.approx(shown.object_pose(name, t)[0], abs=1e-6), (name, k)
+    # The block itself rests through most of the cycle: the ends of each
+    # rest and the samples it moves at.
+    assert len(tracks["part"]["poses"]) < len(times) / 2 and "shown" not in tracks["part"]
+
+    # The USD the same: a stage is written for the frames it is shown
+    # moving at — one that stands still while it is shown, not at all.
+    out = tmp_path / "two.usda"
+    shown.export_usd(out, fps=30)
+    text = out.read_text()
+    assert round(shown.duration * 30) > 1000
+    written = {}
+    for name in stages:
+        leaf = name.rsplit("/", 1)[1]
+        body = text[text.index(f'def Mesh "{leaf}"'):]
+        body = body[:body.index("def Mesh", 10)] if "def Mesh" in body[10:] else body
+        samples = re.search(r"xformOp:translate\.timeSamples = \{(.*?)\}", body, re.S)
+        written[name] = len(samples.group(1).strip().splitlines()) if samples else 0
+        assert "visibility.timeSamples" in body
+    for name in stages:
+        a, b = tracks[name]["shown"][0]
+        assert written[name] <= (b - a + 1) + 2, (name, written[name])
+    still = [name for name in stages if len(tracks[name]["poses"]) == 2]
+    assert still and all(written[name] == 0 for name in still), written

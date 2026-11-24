@@ -134,6 +134,45 @@ pub fn staged_timeline_riding(
     out
 }
 
+/// Hands a display over: from `at` on, each of `names` is stowed — what an
+/// earlier pass shows of a stock gives way to the next pass's picture of
+/// it (the first operation's part to the second operation's stages). Until
+/// then each keeps the track it has; one the timeline does not move is
+/// held at `pose`. Nothing else about the timeline changes.
+pub fn stowed_from(
+    timeline: &SequenceTimeline,
+    names: &[String],
+    pose: Isometry3<f64>,
+    at: f64,
+) -> SequenceTimeline {
+    let mut out = timeline.clone();
+    let end = out.duration;
+    let at = at.clamp(0.0, end);
+    for name in names {
+        let mut spans = match out.objects.iter().find(|track| &track.name == name) {
+            Some(track) => window_spans(&track.spans, 0.0, at),
+            None => vec![TrackSpan::Hold {
+                t0: 0.0,
+                t1: at,
+                pose,
+            }],
+        };
+        if at < end {
+            spans.push(TrackSpan::Stowed {
+                t0: at,
+                t1: end,
+                pose,
+            });
+        }
+        out.objects.retain(|track| &track.name != name);
+        out.objects.push(ObjectTrack {
+            name: name.clone(),
+            spans,
+        });
+    }
+    out
+}
+
 /// A single chain of stages: `stage_names[i]` shows from `stage_times[i]`
 /// until the next stage (the last one through the end of the cycle), and
 /// `target` shows until the first stage. See [`staged_timeline_windows`].

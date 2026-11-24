@@ -273,6 +273,16 @@ class Machining:
         return "\n".join(out)
 
 
+def _shape(shape):
+    """What a cut starts from, as the extension takes it: the part an
+    earlier pass left, or a mesh file."""
+    if isinstance(shape, Machining):
+        return shape.part
+    if isinstance(shape, Path):
+        return str(shape)
+    return shape
+
+
 def _machining(machine: str, stock: str, data: dict) -> Machining:
     design = data["design"] or {}
 
@@ -654,6 +664,7 @@ def check(
     fixtures: Sequence[str] = (),
     design: Optional[Union[str, Path]] = None,
     tolerance: float = 5e-5,
+    shape: Union[Machining, object, str, Path, None] = None,
     **options,
 ) -> Run:
     """A dry run: reads `program` the way the machine's control would —
@@ -669,7 +680,14 @@ def check(
     — with `design`, the finished part as a closed mesh file in the
     stock's own frame — what is left over or missing beyond `tolerance`
     (m). `options` go to the cut (`chord_tolerance`, `max_deviation`,
-    `dt`, `tile_size`)."""
+    `dt`, `tile_size`).
+
+    `shape` is what is cut where that is not the obstacle `stock` as it
+    stands: the part an earlier operation left (its `Machining`, or the
+    `StockCarve` of a robot's carve) or a mesh file in the stock's own
+    frame. A second operation is dry-run on the first one's part this
+    way — and the obstacle may then be no more than a box of the part's
+    size, there to be clamped and gripped."""
     mechanism, table, head = _mechanism(machine)
     joints = None
     if start is not None:
@@ -683,9 +701,9 @@ def check(
         dry = scene.nc_dry_run(mechanism, program, table, [stock, *fixtures], joints)
         machining = _machining(mechanism, stock, dry.machine_stock(
             stock, mechanism, head, list(fixtures), None if design is None else str(design),
-            tolerance, **options))
-    elif fixtures or design is not None:
-        raise ValueError("bt.nc.check: fixtures and a design are checked against a `stock`")
+            tolerance, shape=_shape(shape), **options))
+    elif fixtures or design is not None or shape is not None:
+        raise ValueError("bt.nc.check: fixtures, a design and a shape are checked against a `stock`")
     return Run(
         machine=mechanism,
         program=program,
@@ -716,6 +734,8 @@ def cut(
     fixtures: Sequence[str] = (),
     design: Optional[Union[str, Path]] = None,
     tolerance: float = 5e-5,
+    shape: Union[Machining, object, str, Path, None] = None,
+    window: Optional[tuple[float, float]] = None,
     **options,
 ) -> Machining:
     """What the machine's programs cut out of `stock` over a baked cycle.
@@ -724,12 +744,19 @@ def cut(
     bake: the stock is wherever its own track has it — where the arm
     really put it, clamped to a table that really moved — so the work
     offset, the tool table, the program and the cell's handling all meet
-    in the one result. `fixtures`, `design`, `tolerance` and `options` as
-    in `check`."""
+    in the one result. `fixtures`, `design`, `tolerance`, `shape` and
+    `options` as in `check`.
+
+    A part made in two setups is cut in two calls, the second starting
+    from the first one's part: `cut(tl, op20_machine, "part",
+    shape=cut(tl, op10_machine, "part"))`. And where the cycle brings the
+    machine one part after another, `window = (t0, t1)` takes the program
+    runs that begin in that stretch of the bake — the time *this* part is
+    clamped on it — and leaves the others' to them."""
     mechanism, _, head = _mechanism(machine)
     return _machining(mechanism, stock, timeline.machine_stock(
         stock, mechanism, head, list(fixtures), None if design is None else str(design),
-        tolerance, **options))
+        tolerance, shape=_shape(shape), window=window, **options))
 
 
 def animate(
@@ -742,6 +769,8 @@ def animate(
     design: Optional[Union[str, Path]] = None,
     tolerance: float = 5e-5,
     tools: bool = True,
+    shape: Union[Machining, object, str, Path, None] = None,
+    window: Optional[tuple[float, float]] = None,
     **options,
 ):
     """`cut` with the picture: returns `(timeline, Machining)`, the
@@ -755,11 +784,17 @@ def animate(
     out of collision: the stock itself goes on being what is gripped and
     checked, unseen. Play the returned timeline (`scene.show_timeline`),
     or export it. `options` also take `stage_period` (s — the display
-    lags the cutter by at most this) and `max_stages`."""
+    lags the cutter by at most this) and `max_stages`.
+
+    `shape` and `window` as in `cut`. A part made on two machines is
+    animated in two calls on the one timeline — the second on the
+    timeline the first returned, with `shape=` the first one's part: the
+    first operation's picture then stays until the second machine's first
+    cut and gives way to its stages there."""
     mechanism, _, head = _mechanism(machine)
     shown, data = scene.animate_machining(
         timeline, stock, mechanism, head, list(fixtures), None if design is None else str(design),
-        tolerance, show_tools=tools, **options)
+        tolerance, show_tools=tools, shape=_shape(shape), window=window, **options)
     return shown, _machining(mechanism, stock, data)
 
 
@@ -767,12 +802,13 @@ def animate(
 def _on_table(scene, mechanism: str, table: str, name: str) -> tuple[Point3, Point3]:
     """An obstacle's centre in the table's frame, and its size along that
     frame's axes (the box of its bounds — right for what stands square on
-    a table)."""
+    a table). The centre is the middle of that box, which is not where a
+    mesh has its own origin: a casting's is on the face its drawing is
+    dimensioned from."""
     (tx, ty, tz), tq = scene.link_pose(table, robot=mechanism)
-    (ox, oy, oz), _ = scene.obstacle_pose(name)
     back = (-tq[0], -tq[1], -tq[2], tq[3])
-    centre = _rotate(back, (ox - tx, oy - ty, oz - tz))
     lo, hi = scene.obstacle_bounds(name)
+    centre = _rotate(back, tuple((low + h) / 2 - t for low, h, t in zip(lo, hi, (tx, ty, tz))))
     span = _rotate(back, tuple(h - low for low, h in zip(lo, hi)))
     return centre, tuple(abs(v) for v in span)  # type: ignore[return-value]
 
@@ -791,6 +827,8 @@ def setup_sheet(
     design: Optional[Union[str, Path]] = None,
     tolerance: float = 5e-5,
     title: Optional[str] = None,
+    shape: Union[Machining, object, str, Path, None] = None,
+    run: Optional[Run] = None,
     **options,
 ) -> str:
     """The setup sheet of `program` on `machine`, as Markdown: what an
@@ -803,11 +841,17 @@ def setup_sheet(
     says, flagged where they differ; the speeds the program runs each at;
     the cycle; and the dry run: the travel, what each tool removes, what
     a tool met that it should not have, and the part against its design.
-    `stock`, `fixtures`, `design`, `tolerance` and `options` as in
-    `check`, which this runs."""
+    `stock`, `fixtures`, `design`, `tolerance`, `shape` and `options` as
+    in `check`, which this runs — or give it the dry run already made
+    (`run=`, what `check` returned for the same setup) and it is written
+    up as it is."""
     mechanism, table, head = _mechanism(machine)
-    run = check(scene, machine, program, stock=stock, fixtures=fixtures, design=design,
-                tolerance=tolerance, **options)
+    if run is None:
+        run = check(scene, machine, program, stock=stock, fixtures=fixtures, design=design,
+                    tolerance=tolerance, shape=shape, **options)
+    elif (run.machine, run.program) != (mechanism, program):
+        raise ValueError(f"bt.nc.setup_sheet: the run given is {run.program!r} on {run.machine!r}, "
+                         f"not {program!r} on {mechanism!r}")
     control = scene.nc_machine(mechanism)
     # The machine is the group its mechanism belongs to (`vf2/axes` of `vf2`).
     name = machine.name if isinstance(machine, MachineTool) else mechanism.rsplit("/", 1)[0]

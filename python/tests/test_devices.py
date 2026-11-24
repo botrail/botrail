@@ -458,3 +458,26 @@ def test_linear_axis_named_stops_are_lanes_and_a_leaf_closing_on_the_arm_is_an_e
     shut.step("close", actions=[bt.seq.move_to("gate", "closed")], transition=bt.seq.device_done("gate"))
     with pytest.raises(ValueError, match="device `gate` moves `leaf` into robot"):
         shut.simulate()
+
+
+def test_a_source_puts_a_carrier_on_the_line_the_way_it_is_told_to_stand(scene: bt.Scene) -> None:
+    # A feeder's carriers come out upright unless it says otherwise: a casting
+    # born in a die that opens sideways comes out turned.
+    quarter = (0.0, SQ2, 0.0, SQ2)                      # a quarter turn about Y
+    scene.add_box("shot/0", (0.3, 0.1, 0.05), (5.0, 0.0, 0.1))
+    scene.add_box("shot/1", (0.3, 0.1, 0.05), (5.5, 0.0, 0.1))
+    scene.add_source("caster", ["shot/0", "shot/1"], park=(5.0, 0.0, 0.1), position=(1.5, 1.0, 1.0),
+                     pitch=(0.5, 0.0, 0.0), quaternion=quarter)
+    sq = scene.sequence("cast")
+    sq.step("shot", actions=[bt.seq.start("caster")], transition=bt.seq.elapsed(0.5))
+    tl = sq.simulate()
+    assert tl.object_pose("shot/0", 0.0)[1] == pytest.approx((0.0, 0.0, 0.0, 1.0))    # upright in the magazine
+    position, turned = tl.object_pose("shot/0", 0.4)
+    assert position == pytest.approx((1.5, 1.0, 1.0)) and turned == pytest.approx(quarter)
+    assert tl.object_pose("shot/1", 0.4)[0] == pytest.approx((5.5, 0.0, 0.1))         # one per start
+    # The project says so, and an upright feeder's line is what it always was.
+    line = next(row for row in scene.generate_python().splitlines() if 'add_source("caster"' in row)
+    assert ", quaternion=(0.0, 0.70710678" in line and "park_quaternion" not in line
+    scene.add_source("plain", ["shot/1"], park=(5.5, 0.0, 0.1), position=(2.0, 1.0, 1.0))
+    plain = next(row for row in scene.generate_python().splitlines() if 'add_source("plain"' in row)
+    assert "quaternion" not in plain

@@ -5342,7 +5342,7 @@ class _MachineShape:
     everything else stands still. `pictures` are the gprims by link, each
     with where it stands in that frame."""
 
-    def __init__(self, ref) -> None:
+    def __init__(self, ref, who: str = "machine_tool") -> None:
         from ._core import Robot
         from ._spec import _snapshot_revision, package
 
@@ -5362,18 +5362,18 @@ class _MachineShape:
             else:
                 self.robot = Robot.from_catalog(self.id, revision=revision, format="usd")
         except (ValueError, OSError) as exc:
-            raise ValueError(f"machine_tool: shape {self.id} cannot be read as a model package: {exc}") from exc
+            raise ValueError(f"{who}: shape {self.id} cannot be read as a model package: {exc}") from exc
         self.home = self.robot.link_poses()
         self.pictures: dict[str, list[dict]] = {}
         for shot in self.robot.visuals():
             if shot["asset"] is None:
                 raise ValueError(
-                    f"machine_tool: shape {self.id} draws link {shot['link']!r} from something "
+                    f"{who}: shape {self.id} draws link {shot['link']!r} from something "
                     "other than a USD prim"
                 )
             self.pictures.setdefault(shot["link"].rsplit("/", 1)[-1], []).append(shot)
         if not self.pictures:
-            raise ValueError(f"machine_tool: shape {self.id} draws nothing")
+            raise ValueError(f"{who}: shape {self.id} draws nothing")
 
     def opened(self, role: str, along: Point3) -> float:
         """How far `role` stands open in the file, `along` the way the
@@ -6096,6 +6096,10 @@ def machine_tool(
     the drive's published time, every article lands on the bill with its
     number, and the pack's `interface` (its handshake template and
     signal table) rides on the returned `MachineTool` for `bt.tending`.
+    A pack that sells an automatic front door (an option `front_door`: a
+    machine an arm loads from the front, like a parts washer) stands with
+    it: `front_drive` picks among what it sells — `"manual"` the leaf
+    somebody slides — and the leaves land on the bill under its number.
 
     With `shape=` — a model package of the machine's geometry (a
     catalog id or a package directory: a reference model drawn from
@@ -6152,6 +6156,14 @@ def machine_tool(
             if door_side is not _DEFAULT:
                 params["door_side"] = spec.choose("door_side", door_side)
             door_side = str(params["door_side"])
+        if "front_door" in params:
+            # The automatic front door is an option the pack sells too: the
+            # caller's drive is matched against it, the pack's default
+            # stands otherwise (`manual`: the leaf somebody slides).
+            if front_drive is not None:
+                params["front_door"] = spec.choose("front_door", str(front_drive))
+            chosen = params["front_door"]
+            front_drive = None if chosen in (None, "none", "manual") else str(chosen)
         column = float(params.get("column_mm") or 0.0) / 1000.0
         mech = spec.mechanical
         if size is None and mech.get("footprint_mm") and mech.get("height_mm"):
@@ -6832,11 +6844,18 @@ def machine_tool(
 
     def front_article() -> None:
         """The automatic front door on the bill: each leaf's axis is a
-        door row — an option to order, with no number here to order it
-        by, so the rows stand unidentified until somebody pins one."""
+        door row. A pack that sells the door (a `front_door` component)
+        names the rows; without one it is an option to order with no
+        number here to order it by, and the rows stand unidentified until
+        somebody pins one."""
+        sold = spec is not None and spec.has_component("front_door")
+        named = {"category": "machine_tool.door"}
+        if sold:
+            named = {"category": spec.category("front_door", "machine_tool.door"), "catalog": spec.catalog_ref,
+                     "manufacturer": manufacturer, "model": spec.part_number("front_door", **params)}
         for axis, tag in zip(built.front_doors, ("left", "right")):
             scene.set_part(
-                axis, kind="device", category="machine_tool.door",
+                axis, kind="device", **named,
                 description=f"automatic front door, {tag} leaf",
                 drive=front_drive, opening_mm=f"{fw * 1e3:.0f}x{fh * 1e3:.0f}",
                 stroke_mm=round(fw / 2 * 1e3, 1), open_s=round(fw / 2 / front_rate, 3),
@@ -7245,6 +7264,520 @@ def lathe(
         scene.set_part(f"{name}/panel", kind="group", category=spec.category("panel", "hmi.panel"), qty=1,
                        catalog=spec.catalog_ref, manufacturer=manufacturer,
                        model=spec.part_number("panel", **params), buttons=float(len(built.buttons)))
+    return built
+
+
+# ------------------------------------------------------ die casting machine
+
+# A cold-chamber die casting machine of the public catalogue: UBE Machinery's
+# UB850iS2 (8,500 kN) — its main specifications, its dimension table (A to N)
+# and its die-mounting drawing. All in metres, in the machine's own frame:
+# origin on the floor under the centre of the fixed platen's die face, +X the
+# way the die opens, -Y the operator's side, +Y the helper's.
+DCM_CLAMP_KN = 8500.0
+DCM_PLATEN_FIXED = (1.485, 1.4405)   # the fixed platen's face, wide x high (die-mounting drawing)
+DCM_PLATEN_MOVING = (1.452, 1.400)
+DCM_TIE_BAR_PITCH = 1.111            # centre to centre, both ways
+DCM_TIE_BAR_D = 0.180                # the pitch less the 931 mm between the bars
+DCM_DIE_STROKE = 0.760
+DCM_DIE_THICKNESS = (0.400, 0.950)
+DCM_MIN_DIE = (0.620, 0.620)
+DCM_EJECTOR_STROKE = 0.125
+DCM_PLUNGER_STROKE = 0.750
+DCM_TIP_PROJECTION = 0.355           # how much of that stroke lies past the fixed platen's die face
+DCM_SHOT_POSITION = -0.250           # the sleeve's axis from the machine centre
+DCM_TIPS = (0.080, 0.090, 0.100)     # plunger tips it takes (0.090 the standard one)
+DCM_CENTRE_HEIGHT = 1.650            # E draws the shot cylinder's centre at 1,400 mm; the machine's is 250 above
+DCM_LENGTH = (3.609, 5.450)          # from the die face to the injection end (C) and to the far end (B - C)
+DCM_ACCUMULATOR_TOP = 4.135          # F
+DCM_COVER_HELPER = 1.372             # N: machine centre to the helper-side cover
+DCM_PANEL = (0.906, 1.600, 0.540)    # M: centre to the control panel's face; its length and its depth
+DCM_POUR_KG = 8.0                    # the USL-05 ladle the catalogue pairs with it
+DCM_MASS_KG = 35000.0
+# What the catalogue does not dimension: read off its drawings' scale, or design values.
+DCM_PLATEN_THICKNESS = (0.250, 0.515)   # the fixed platen (at the sleeve, behind which the ladle pours) and the moving one
+DCM_BED = (1.600, 0.730)                # the base's width and the height of its top
+DCM_CLAMP_SPEED = 0.40                  # m/s the moving platen traverses at (no dry cycle is published)
+DCM_PLATEN: Color = (0.56, 0.60, 0.64)
+DCM_DOOR: Color = (0.86, 0.80, 0.30)
+
+
+@dataclass
+class DieCastingMachine(Built):
+    """What `die_casting_machine` built, and the names a casting cell
+    addresses.
+
+    `axes` is the mechanism — a robot of three prismatic joints: `clamp`
+    (the moving platen from die closed, 0, to the die stroke), `eject`
+    (the ejector plate out of the moving half) and `shot` (the plunger tip
+    from rest toward the die) — with the links `platen_link` (what the
+    die's moving half is attached to), `ejector_link` (what a casting
+    rides while it is pushed off) and `plunger_link`.
+
+    `die` is the die's two thicknesses (fixed, moving) the machine was set
+    up for; `sleeve` the sleeve's working length that follows from it —
+    the plunger tip at rest to the parting plane — and `shot_end` the
+    plunger stroke at which the tip stands in the parting plane. `tip` is
+    the plunger tip fitted. `door` is the operator-side safety door's axis
+    (`None` without a drive) and `door_lanes` its closed and open ends;
+    `estop` the E-stop lane.
+
+    Frames: `parting` (the centre of the parting plane on the machine's
+    centre line, +Z the way the die opens, +Y up, +X toward the helper's
+    side — where a die drawn in its part's frame is placed), `pour` (the
+    sleeve's pour hole, +Z up) and `centre` (the machine centre at the
+    fixed platen's die face)."""
+
+    axes: str = ""
+    platen_link: str = "moving_platen"
+    ejector_link: str = "ejector"
+    plunger_link: str = "plunger"
+    die: Point2 = (0.0, 0.0)
+    die_stroke: float = 0.0
+    ejector_stroke: float = 0.0
+    plunger_stroke: float = 0.0
+    clamp_kn: float = 0.0
+    tip: float = 0.0
+    sleeve: float = 0.0
+    shot_end: float = 0.0
+    pour_kg: Optional[float] = None
+    centre_height: float = 0.0
+    shot_height: float = 0.0
+    tie_bars: tuple[str, ...] = ()
+    door: Optional[str] = None
+    door_lanes: Optional[tuple[str, str]] = None
+    door_objects: list[str] = field(default_factory=list)
+    estop: Optional[str] = None
+    parting: str = ""
+    pour: str = ""
+    centre: str = ""
+
+
+def die_casting_machine(
+    scene,
+    name: str,
+    position: Point2 | Point3 = (0.0, 0.0),
+    *,
+    yaw: float = 0.0,
+    die: Point2 = (0.20, 0.20),
+    die_size: Optional[Point2] = None,
+    tip: Optional[float] = None,
+    door: Union[str, None, object] = _DEFAULT,
+    door_speed: Optional[float] = None,
+    catalog: Optional["CatalogRef"] = None,
+    shape: Optional["CatalogRef"] = None,
+    model: Optional[str] = None,
+    manufacturer: Optional[str] = None,
+    color: Color = MACHINE_SHELL,
+    **attributes,
+) -> DieCastingMachine:
+    """A cold-chamber die casting machine as the envelopes a casting cell
+    verifies against, and as a mechanism its program moves. It stands at
+    `position` — the floor point under the centre of the fixed platen's
+    die face (x, y[, floor z]) — opening its die along +X before `yaw`,
+    the operator's side on -Y and the helper's on +Y. Without a `catalog`
+    pack it is UBE Machinery's UB850iS2 of the public catalogue (`DCM_*`
+    above); with one, the pack's figures.
+
+    `die = (fixed, moving)` is the thickness of the die's two halves: it
+    sets where the moving platen stands with the die shut, and how long
+    the sleeve is — the plunger's rest to the parting plane — which is
+    what a ladle pours into. `die_size = (wide, high)` is checked against
+    the tie bars and the least die the platens take. `tip` is the plunger
+    tip fitted, one of those the machine takes (its standard one by
+    default).
+
+    What it puts in the scene, all of it collision-checked:
+
+    * the base, the fixed platen, the four **tie bars**, the toggle end
+      under its covers (out to the helper-side cover and the control
+      panel on the operator's side), the injection end with its
+      accumulator, and the shot sleeve behind the fixed platen;
+    * a **mechanism** `<name>/axes`: the moving platen on `clamp` (0 with
+      the die shut, up to the die stroke), the ejector plate on `eject`
+      and the plunger tip on `shot` (0 at rest behind the pour hole; at
+      `shot_end` the tip stands in the parting plane). A casting cell's
+      own program ramps them (`bt.casting.sequence` writes it from the
+      casting conditions), and the mechanism is checked against every
+      arm each tick. Attach the die's moving half to `platen_link`;
+    * the operator-side **safety door** — `door="servo"` / `"air"` make it
+      a linear axis `<name>/door` with the stops `closed` and `open`, the
+      lanes a die-close is guarded by; `door=None` leaves it out. A pack
+      that sells the automatic door (`door` among its options) says which
+      drive, and names its line on the bill. The helper's side is left
+      open: that is where an arm goes in, and the cell's fence is the
+      guard there.
+
+    Frames: `<name>/parting`, `<name>/pour` and `<name>/centre` (see
+    `DieCastingMachine`). The die itself is the cell's: place its halves
+    at `parting`, the fixed one standing still, the moving one attached.
+
+    With `shape=` — a model package of the machine's geometry (a
+    reference model: `ube_machinery/ub-is2/ub850is2-reference`) — the
+    machine is drawn as that model draws it. The package's root frame is
+    the machine's own, and its links are named for what they are:
+    `moving_platen`, `ejector` and `plunger` ride the mechanism's links
+    of the same names — the platen where this die puts it, whatever die
+    the file was drawn with — `door` is the safety door's leaf, and
+    everything else stands still. The envelopes go on being what is
+    collided and verified against; they are no longer what is seen — a
+    plan view (`scene.export_layout`) still draws the bed, the toggle and
+    injection ends and the control panel where they stand.
+
+    Refused rather than clipped: a die thicker or thinner than the
+    platens open to, wider than the tie bars leave or smaller than the
+    platens take, and a plunger tip the machine does not take."""
+    spec = None
+    figures = {
+        "clamp_kn": DCM_CLAMP_KN, "fixed": DCM_PLATEN_FIXED, "moving": DCM_PLATEN_MOVING,
+        "pitch": DCM_TIE_BAR_PITCH, "bar": DCM_TIE_BAR_D, "stroke": DCM_DIE_STROKE,
+        "thickness": DCM_DIE_THICKNESS, "min_die": DCM_MIN_DIE, "eject": DCM_EJECTOR_STROKE,
+        "plunger": DCM_PLUNGER_STROKE, "projection": DCM_TIP_PROJECTION, "shot": DCM_SHOT_POSITION,
+        "tips": DCM_TIPS, "tip": DCM_TIPS[1], "centre": DCM_CENTRE_HEIGHT, "length": DCM_LENGTH,
+        "accumulator": DCM_ACCUMULATOR_TOP, "cover": DCM_COVER_HELPER, "panel": DCM_PANEL,
+        "pour_kg": DCM_POUR_KG, "mass_kg": DCM_MASS_KG, "platens": DCM_PLATEN_THICKNESS,
+    }
+    if catalog is not None:
+        from ._spec import Spec
+
+        spec = Spec.load(catalog)
+        if spec.generator != "catalog_only":      # a pack of figures alone (r1) is read the same way
+            spec.expect_generator("die_casting_machine")
+        # The whole table: a machine's figures are pairs and ranges
+        # (`spec.specs()` keeps the plain numbers a bill carries).
+        s = dict(spec.manifest.get("specs") or {})
+        # The automatic door is an option the pack sells: the caller's
+        # drive is matched against it, the pack's default stands otherwise.
+        if "door" in spec.params():
+            if door is _DEFAULT:
+                door = spec.default("door")
+            elif door is not None:
+                door = spec.choose("door", str(door))
+            door = None if door in (None, "none") else str(door)
+
+        def mm(key: str, default):
+            value = s.get(key)
+            if value is None:
+                return default
+            if isinstance(value, (list, tuple)):
+                return tuple(float(v) / 1000.0 for v in value)
+            return float(value) / 1000.0
+
+        layout = s.get("layout_mm") or {}
+        between = mm("tie_bar_clear_mm", None)
+        bar = mm("tie_bar_diameter_mm", figures["bar"])
+        panel = layout.get("control_panel") or (DCM_PANEL[1] * 1e3, DCM_PANEL[2] * 1e3)
+        figures.update({
+            "clamp_kn": float(s.get("clamp_force_kn", figures["clamp_kn"])),
+            "fixed": mm("fixed_platen_mm", figures["fixed"]),
+            "moving": mm("moving_platen_mm", figures["moving"]),
+            "bar": bar,
+            "pitch": between[0] + bar if between else figures["pitch"],
+            "stroke": mm("die_stroke_mm", figures["stroke"]),
+            "thickness": mm("die_thickness_mm", figures["thickness"]),
+            "min_die": mm("min_die_mm", figures["min_die"]),
+            "eject": (mm("ejector_stroke_mm", (0.0, figures["eject"])) or (0.0, figures["eject"]))[-1],
+            "plunger": mm("plunger_stroke_mm", figures["plunger"]),
+            "projection": mm("tip_projection_stroke_mm", figures["projection"]),
+            "shot": mm("shot_position_mm", figures["shot"]),
+            "tips": mm("tip_diameters_mm", figures["tips"]),
+            "tip": mm("tip_diameter_mm", figures["tip"]),
+            "centre": mm("machine_center_height_mm", figures["centre"]),
+            "length": ((float(layout["C"]) / 1e3, (float(layout["B"]) - float(layout["C"])) / 1e3)
+                       if "B" in layout and "C" in layout else figures["length"]),
+            "accumulator": float(layout["F"]) / 1e3 if "F" in layout else figures["accumulator"],
+            "cover": float(layout["N"]) / 1e3 if "N" in layout else figures["cover"],
+            "panel": (float(layout["M"]) / 1e3 if "M" in layout else DCM_PANEL[0],
+                      float(panel[0]) / 1e3, float(panel[1]) / 1e3),
+            "pour_kg": (s.get("ladle") or {}).get("max_pour_kg", figures["pour_kg"]),
+            "mass_kg": float(s.get("mass_kg", figures["mass_kg"])),
+            "platens": mm("platen_thickness_mm", figures["platens"]),
+        })
+        manufacturer = manufacturer or spec.manufacturer
+        model = model or spec.name
+    f = figures
+    t_fixed, t_moving = (float(v) for v in f["platens"])
+    die_fixed, die_moving = (float(v) for v in die)
+    lo, hi = f["thickness"]
+    if not lo - 1e-9 <= die_fixed + die_moving <= hi + 1e-9:
+        raise ValueError(
+            f"die_casting_machine: a die {(die_fixed + die_moving) * 1e3:.0f} mm thick "
+            f"({die_fixed * 1e3:.0f} + {die_moving * 1e3:.0f}) is outside what the platens close on "
+            f"({lo * 1e3:.0f} to {hi * 1e3:.0f} mm)"
+        )
+    between = f["pitch"] - f["bar"]
+    if die_size is not None:
+        dw, dh = (float(v) for v in die_size)
+        if dw > between + 1e-9 or dh > between + 1e-9:
+            raise ValueError(
+                f"die_casting_machine: a die {dw * 1e3:.0f} x {dh * 1e3:.0f} mm does not pass between the "
+                f"tie bars ({between * 1e3:.0f} mm apart)"
+            )
+        if dw < f["min_die"][0] - 1e-9 or dh < f["min_die"][1] - 1e-9:
+            raise ValueError(
+                f"die_casting_machine: a die {dw * 1e3:.0f} x {dh * 1e3:.0f} mm is smaller than the platens "
+                f"take ({f['min_die'][0] * 1e3:.0f} x {f['min_die'][1] * 1e3:.0f} mm at least)"
+            )
+    tip = float(f["tip"] if tip is None else tip)
+    if not any(abs(tip - t) < 1e-9 for t in f["tips"]):
+        raise ValueError(
+            f"die_casting_machine: a {tip * 1e3:.0f} mm plunger tip is not one the machine takes "
+            f"({', '.join(f'{t * 1e3:.0f}' for t in f['tips'])} mm)"
+        )
+    if door is _DEFAULT:
+        door = "servo"
+    if door is not None and door not in DOOR_SPEED:
+        raise ValueError(f"die_casting_machine: door is one of {sorted(DOOR_SPEED)} or None, not {door!r}")
+    rate = float(door_speed) if door_speed is not None else (DOOR_SPEED[door] if door else 0.0)
+    if door is not None and rate <= 0:
+        raise ValueError("die_casting_machine: door_speed must be positive")
+
+    drawn = None if shape is None else _MachineShape(shape, "die_casting_machine")
+    x, y = float(position[0]), float(position[1])
+    z0 = float(position[2]) if len(position) > 2 else 0.0
+    c, s_ = math.cos(yaw), math.sin(yaw)
+    q = _yaw_quat(yaw)
+    built = DieCastingMachine(name)
+
+    def world(dx: float, dy: float) -> tuple[float, float]:
+        return x + c * dx - s_ * dy, y + s_ * dx + c * dy
+
+    pictured: set[str] = set()
+
+    def picture(tag: str, shot: dict, shift: Point3 = (0.0, 0.0, 0.0), onto=None) -> str:
+        """One gprim of the shape package, where the file has it moved
+        by `shift` (the machine's own frame): bound to `onto` — a box
+        `(name, centre)` — or to a carrier of its own, out of collision."""
+        at = tuple(p + d for p, d in zip(shot["position"], shift))
+        if onto is None:
+            px, py = world(at[0], at[1])
+            made, centre = _trim(scene, built, f"{name}/shape/{tag}", (0.01, 0.01, 0.01),
+                                 (px, py, z0 + at[2]), q), at
+        else:
+            made, centre = onto
+        path, prim, transform = shot["asset"]
+        scene.set_obstacle_visual_asset(
+            made, path, prim,
+            _placed(transform, shot["quaternion"], tuple(a - b for a, b in zip(at, centre))),
+        )
+        scene.set_obstacle_material(made)
+        pictured.add(made)
+        return made
+
+    def stands(role: str) -> Point3:
+        return next(pose[0] for link, pose in drawn.home.items() if link.rsplit("/", 1)[-1] == role)
+
+    # What a plan view shows of the machine — the envelopes that stand on
+    # the floor, and the tallest of the rest — each as (size, centre) in
+    # the machine's own frame.
+    outline: list[tuple[Point3, Point3]] = []
+
+    def box(tag: str, sz: Point3, at: Point3, colour: Color = color, *, finish: _Finish = _PAINT,
+            plan: bool = False) -> str:
+        px, py = world(at[0], at[1])
+        made = scene.add_box(f"{name}/{tag}", size=sz, position=(px, py, z0 + at[2]), quaternion=q, color=colour)
+        _finish(scene, made, finish)
+        built.obstacles.append(made)
+        if plan:
+            outline.append((sz, at))
+        return made
+
+    def bar(tag: str, radius: float, x0: float, x1: float, dy: float, dz: float, colour: Color,
+            finish: _Finish = _MACHINED_METAL) -> str:
+        """A cylinder along the machine's X from `x0` to `x1`."""
+        px, py = world((x0 + x1) / 2, dy)
+        made = scene.add_cylinder(f"{name}/{tag}", radius=radius, length=x1 - x0,
+                                  position=(px, py, z0 + dz), quaternion=_axis_quat(c, s_), color=colour)
+        _finish(scene, made, finish)
+        built.obstacles.append(made)
+        return made
+
+    centre, shot_z = f["centre"], f["centre"] + f["shot"]
+    to_injection, to_far = f["length"]
+    bed_w, bed_top = DCM_BED
+    fw, fh = f["fixed"]
+    mw, mh = f["moving"]
+    half = f["pitch"] / 2
+    # The toggle end starts behind where the moving platen can ever stand.
+    housing = hi + f["stroke"] + t_moving + 0.10
+    if housing > to_far - 0.5:
+        raise ValueError("die_casting_machine: the die stroke and thickness leave no room for the toggle end")
+    rest = -(f["plunger"] - f["projection"])           # the plunger tip at rest, from the die face
+    sleeve = die_fixed - rest                            # ... to the parting plane
+    if sleeve <= 0 or die_fixed > f["projection"] + 1e-9:
+        raise ValueError(
+            f"die_casting_machine: the plunger reaches {f['projection'] * 1e3:.0f} mm past the platen's face; "
+            f"a fixed half {die_fixed * 1e3:.0f} mm thick puts the parting plane beyond it"
+        )
+
+    # -- what stands still -------------------------------------------------
+    box("bed", (housing + 1.0, bed_w, bed_top), ((housing - 1.0) / 2, 0.0, bed_top / 2), MACHINE_BED,
+        finish=_CAST_METAL, plan=True)
+    top = centre + fh / 2
+    box("fixed_platen", (t_fixed, fw, top - bed_top), (-t_fixed / 2, 0.0, (top + bed_top) / 2), DCM_PLATEN,
+        finish=_CAST_METAL)
+    bars = []
+    for tag, sy, sz in (("ul", 1, 1), ("ur", -1, 1), ("ll", 1, -1), ("lr", -1, -1)):
+        bars.append(bar(f"tie_bar/{tag}", f["bar"] / 2, -t_fixed - 0.22, housing + 0.6,
+                        sy * half, centre + sz * half, TABLE_STEEL))
+    built.tie_bars = tuple(bars)
+    panel_y, panel_l, panel_d = f["panel"]
+    cover_top = centre + mh / 2 + 0.10
+    # The toggle end: from the control panel's face on the operator's side
+    # to the cover on the helper's.
+    box("toggle", (to_far - housing, panel_y + f["cover"], cover_top),
+        ((to_far + housing) / 2, (f["cover"] - panel_y) / 2, cover_top / 2), plan=True)
+    box("control_panel", (panel_l, panel_d, 1.95), (to_far - panel_l / 2, -(panel_y + panel_d / 2), 0.975), plan=True)
+    # The injection end: the shot cylinder on its frame, the accumulator
+    # standing on it, and the sleeve running into the fixed platen.
+    inj_top = shot_z + 0.35
+    box("injection", (to_injection - 1.0, 0.90, inj_top), (-(to_injection + 1.0) / 2, 0.0, inj_top / 2), plan=True)
+    ax, ay = world(-to_injection + 0.75, 0.30)
+    made = scene.add_cylinder(f"{name}/accumulator", radius=0.22, length=f["accumulator"] - inj_top,
+                              position=(ax, ay, z0 + (f["accumulator"] + inj_top) / 2), color=DCM_PLATEN)
+    _finish(scene, made, _PAINT)
+    built.obstacles.append(made)
+    outline.append(((0.44, 0.44, f["accumulator"] - inj_top), (-to_injection + 0.75, 0.30,
+                                                               (f["accumulator"] + inj_top) / 2)))
+    bar("sleeve", 0.075, -1.0, -t_fixed, 0.0, shot_z, TABLE_STEEL)
+
+    # -- the mechanism -----------------------------------------------------
+    from ._core import Robot
+
+    urdf = _axes_urdf(
+        f"{name}_axes".replace("/", "_"),
+        links=[
+            ("moving_platen", (t_moving, mw, mh), (t_moving / 2, 0.0, 0.0),
+             None if drawn is not None and "moving_platen" in drawn.pictures else DCM_PLATEN),
+            ("ejector", None, None, None),
+            ("plunger", None, None, None),
+        ],
+        joints=[
+            ("clamp", "base", "moving_platen", (die_fixed + die_moving, 0.0, centre), (1.0, 0.0, 0.0),
+             0.0, f["stroke"], DCM_CLAMP_SPEED),
+            ("eject", "moving_platen", "ejector", (0.0, 0.0, 0.0), (-1.0, 0.0, 0.0), 0.0, f["eject"], 0.30),
+            ("shot", "base", "plunger", (rest, 0.0, shot_z), (1.0, 0.0, 0.0), 0.0, f["plunger"], 7.0),
+        ],
+    )
+    mechanism = scene.add_robot(Robot.from_urdf_string(urdf), name=f"{name}/axes",
+                                base_position=(x, y, z0), base_quaternion=q)
+    # The platen slides on the tie bars: contact by construction.
+    for tie in bars:
+        scene.allow_link_obstacle_contact("moving_platen", tie, robot=mechanism)
+    built.axes = mechanism
+    built.die = (die_fixed, die_moving)
+    built.die_stroke, built.ejector_stroke, built.plunger_stroke = f["stroke"], f["eject"], f["plunger"]
+    built.clamp_kn, built.tip, built.sleeve, built.shot_end = f["clamp_kn"], tip, sleeve, sleeve
+    built.pour_kg = None if f["pour_kg"] is None else float(f["pour_kg"])
+    built.centre_height, built.shot_height = centre, shot_z
+
+    # -- the operator-side safety door -------------------------------------
+    door_y = -(mw / 2 + 0.22)
+    leaf_l, leaf_h = housing + 0.15, cover_top - bed_top
+    if door is not None:
+        leaf = box("door/leaf", (leaf_l, 0.04, leaf_h), (leaf_l / 2 - 0.15, door_y, bed_top + leaf_h / 2), DCM_DOOR)
+        # A mesh guard: seen through, as the picture of what stands behind it.
+        scene.set_obstacle_material(leaf, metalness=0.0, roughness=0.5, opacity=0.30)
+        rides = [leaf]
+        if drawn is not None and "door" in drawn.pictures:
+            # The leaf is what the package's door draws — shut where the
+            # leaf stands shut, whatever pose the file drew it in.
+            back = drawn.opened("door", (1.0, 0.0, 0.0))
+            middle = (leaf_l / 2 - 0.15, door_y, bed_top + leaf_h / 2)
+            for i, shot in enumerate(drawn.pictures["door"]):
+                if i == 0:
+                    picture("door", shot, (-back, 0.0, 0.0), onto=(leaf, middle))
+                else:
+                    rides.append(picture(f"door_{i}", shot, (-back, 0.0, 0.0)))
+        axis = f"{name}/door"
+        travel = leaf_l - 0.10
+        scene.add_linear_axis(axis, objects=rides, axis=(c, s_, 0.0), speed=rate, range=(0.0, travel),
+                              stops={"closed": 0.0, "open": travel})
+        built.devices.append(axis)
+        built.door, built.door_objects = axis, rides
+        built.door_lanes = (f"{axis}/closed", f"{axis}/open")
+    built.estop = f"{name}/estop"
+    scene.define_signal(built.estop)
+
+    # -- frames --------------------------------------------------------------
+    px, py = world(die_fixed, 0.0)
+    built.parting = f"{name}/parting"
+    scene.add_frame(built.parting, position=(px, py, z0 + centre), quaternion=_mul_quat(q, (0.5, 0.5, 0.5, 0.5)))
+    px, py = world(rest + 0.06, 0.0)
+    built.pour = f"{name}/pour"
+    scene.add_frame(built.pour, position=(px, py, z0 + shot_z + 0.075), quaternion=q)
+    built.centre = f"{name}/centre"
+    scene.add_frame(built.centre, position=(x, y, z0 + centre), quaternion=q)
+    built.frames += [built.parting, built.pour, built.centre]
+
+    # -- the picture ----------------------------------------------------------
+    if drawn is not None:
+        # The file stands as its author left it: the platen wherever the
+        # die it was drawn for put it, the plunger wherever it rested.
+        # Each moving link's picture goes to where this machine has that
+        # link — the die shut on this die, the plunger at rest.
+        here = {"moving_platen": (die_fixed + die_moving, 0.0, centre), "ejector": (die_fixed + die_moving, 0.0, centre),
+                "plunger": (rest, 0.0, shot_z)}
+        # The first pictures that stand still are bound to boxes the size
+        # of the envelopes in `outline` — out of collision — so a plan view
+        # shows the machine as it does without the package; a package that
+        # draws fewer than there are takes one box round the rest.
+        still = sum(len(shots) for role, shots in drawn.pictures.items() if role not in here and role != "door")
+        slabs = outline[:still]
+        if 0 < still < len(outline):
+            others = outline[still - 1:]
+            near = [min(mid[k] - size_[k] / 2 for size_, mid in others) for k in range(3)]
+            far = [max(mid[k] + size_[k] / 2 for size_, mid in others) for k in range(3)]
+            slabs[-1] = (tuple(b - a for a, b in zip(near, far)), tuple((a + b) / 2 for a, b in zip(near, far)))
+        slabs.reverse()
+        for role, shots in drawn.pictures.items():
+            for i, shot in enumerate(shots):
+                tag = role if i == 0 else f"{role}_{i}"
+                if role in here:
+                    there = stands(role)
+                    made = picture(tag, shot, tuple(a - b for a, b in zip(here[role], there)))
+                    scene.attach(made, link=role, robot=mechanism)
+                elif role == "door":
+                    continue       # on the leaf already — or this machine stands without the door the file draws
+                elif slabs:
+                    size_, mid = slabs.pop()
+                    px, py = world(mid[0], mid[1])
+                    carrier = _trim(scene, built, f"{name}/shape/{tag}", size_, (px, py, z0 + mid[2]), q)
+                    picture(tag, shot, onto=(carrier, mid))
+                else:
+                    picture(tag, shot)
+        # The envelopes stay collided; what is seen from here on is the package.
+        for made in built.obstacles:
+            if made not in pictured:
+                scene.set_obstacle_visible(made, False)
+
+    # -- the bill ------------------------------------------------------------
+    recorded = {
+        "clamp_kn": f["clamp_kn"], "die_stroke_mm": round(f["stroke"] * 1e3, 1),
+        "die_thickness_mm": f"{lo * 1e3:.0f}-{hi * 1e3:.0f}", "tie_bars_mm": round(between * 1e3, 1),
+        "plunger_stroke_mm": round(f["plunger"] * 1e3, 1), "ejector_stroke_mm": round(f["eject"] * 1e3, 1),
+        "tip_mm": round(tip * 1e3, 1), "die_mm": f"{die_fixed * 1e3:.0f}+{die_moving * 1e3:.0f}",
+        "sleeve_mm": round(sleeve * 1e3, 1), **_kg(f["mass_kg"]),
+    }
+    if spec is None:
+        scene.set_part(name, kind="group", category="machine.die_casting", qty=1,
+                       **_identity(model, manufacturer, {**recorded, **attributes}))
+    else:
+        scene.set_part(name, kind="group", category=spec.category("product", "machine.die_casting"), qty=1,
+                       catalog=spec.catalog_ref, manufacturer=manufacturer, model=model,
+                       description=spec.name, **{**recorded, **attributes})
+    if built.door is not None:
+        figures = {"drive": door, "stroke_mm": round((leaf_l - 0.10) * 1e3, 1),
+                   "open_s": round((leaf_l - 0.10) / rate, 3)}
+        if spec is not None and spec.has_component("door"):
+            # The door the maker sells with the machine: its own line, by its name.
+            scene.set_part(built.door, kind="device", category=spec.category("door", "machine.die_casting.door"),
+                           qty=1, catalog=spec.catalog_ref, manufacturer=manufacturer,
+                           model=spec.part_number("door", door=door), description="operator-side safety door",
+                           **figures, **_kg(spec.mass_kg("door", door=door)))
+        else:
+            scene.set_part(built.door, kind="device", category="machine.die_casting.door",
+                           description="operator-side safety door", **figures)
     return built
 
 

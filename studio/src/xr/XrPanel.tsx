@@ -6,6 +6,7 @@ import { useStudioStore } from "../store";
 import { xrActions } from "./actions";
 import {
   PANEL_ACTIONS,
+  PANEL_MOUNT,
   PANEL_PX,
   PANEL_SIZE,
   type PanelState,
@@ -52,9 +53,8 @@ export function XrPanel() {
   return (
     <primitive
       object={panel.mesh}
-      // Floating over the back of the hand, tilted up toward the eyes.
-      position={[0, 0.07, -0.05]}
-      rotation={[-Math.PI / 3, 0, 0]}
+      position={PANEL_MOUNT.position}
+      rotation={PANEL_MOUNT.rotation}
       onPointerDown={(e: ThreeEvent<PointerEvent>) => {
         e.stopPropagation();
         const uv = e.uv;

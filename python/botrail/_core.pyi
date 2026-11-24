@@ -615,7 +615,21 @@ class Scene:
         stage_period: float = 2.0,
         max_stages: int = 40,
         show_tools: bool = True,
+        shape: Union[StockCarve, str, Path, None] = None,
+        window: Optional[tuple[float, float]] = None,
     ) -> tuple["SequenceTimeline", dict[str, Any]]: ...
+    def show_shapes(
+        self,
+        timeline: "SequenceTimeline",
+        target: str,
+        stages: list[
+            Union[
+                tuple[float, Union[StockCarve, str, Path, None]],
+                tuple[float, Union[StockCarve, str, Path, None], Optional[tuple[float, float, float]]],
+            ]
+        ],
+        legend: Optional[tuple[str, list[tuple[tuple[float, float, float], str]]]] = None,
+    ) -> "SequenceTimeline": ...
     def add_nc_program(self, name: str, text: str) -> None: ...
     def remove_nc_program(self, name: str) -> None: ...
     @property
@@ -717,6 +731,8 @@ class Scene:
         robot: Optional[str] = None,
         tcp_link: Optional[str] = None,
         voxel_size: Optional[float] = None,
+        window: Optional[tuple[float, float]] = None,
+        shape: Union[StockCarve, str, Path, None] = None,
     ) -> "SequenceTimeline": ...
     def timeline_from_trajectory(
         self,
@@ -928,6 +944,8 @@ class Scene:
         pitch: Optional[tuple[float, float, float]] = None,
         interval: float = 0.0,
         running: bool = False,
+        quaternion: Optional[tuple[float, float, float, float]] = None,
+        park_quaternion: Optional[tuple[float, float, float, float]] = None,
     ) -> None: ...
     def add_sink(
         self,
@@ -1458,6 +1476,7 @@ class SequenceTimeline:
     @property
     def ropes(self) -> list[str]: ...
     def _rope_track_json(self, name: str) -> str: ...
+    def _wire_json(self) -> str: ...
     def machine_stock(
         self,
         stock: str,
@@ -1472,6 +1491,8 @@ class SequenceTimeline:
         dt: float = 0.01,
         stage_period: float = 2.0,
         max_stages: int = 40,
+        shape: Union[StockCarve, str, Path, None] = None,
+        window: Optional[tuple[float, float]] = None,
     ) -> dict[str, Any]: ...
     def carve_stock(
         self,
@@ -1485,6 +1506,8 @@ class SequenceTimeline:
         cutter_length: float = 0.03,
         dt: float = 0.01,
         voxel_size: Optional[float] = None,
+        window: Optional[tuple[float, float]] = None,
+        shape: Union[StockCarve, str, Path, None] = None,
     ) -> "StockCarve": ...
     def spray_coat(
         self,

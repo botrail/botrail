@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 
 import { useDockReserve } from "../dockReserve";
+import { followable } from "../follow";
 import { identityFor, identityText } from "../partIdentity";
 import { headlineSpecs } from "../specFormat";
 import { robotByName, useStudioStore, type RobotUiState, type Selection } from "../store";
@@ -56,6 +57,8 @@ export function FocusCard() {
   const overlayOpen = useStudioStore((s) => s.sfcOpen || s.ldOpen || s.ioOpen || s.topoOpen || s.ncOpen);
   const docked = useStudioStore((s) => s.playback !== null);
   const base = useStudioStore((s) => selectionLabel(s.selection, s.robots));
+  const follow = useStudioStore((s) => s.follow);
+  const setFollow = useStudioStore((s) => s.setFollow);
   const [el, setEl] = useState<HTMLDivElement | null>(null);
   useDockReserve(el, docked);
   const identity = useMemo(() => identityFor(selection, index), [selection, index]);
@@ -73,22 +76,39 @@ export function FocusCard() {
 
   if (!connected) return null;
 
+  // What is selected can be followed: the view stays on it as it moves.
+  const target = followable(selection);
+  const following = target !== null && follow === target;
+  const followButton = target && (
+    <button
+      className={`fc-follow${following ? " on" : ""}`}
+      title={following ? "stop following" : "follow: keep the view on it as it moves"}
+      onClick={(e) => {
+        e.stopPropagation();
+        setFollow(following ? null : target);
+      }}
+    >
+      ◎
+    </button>
+  );
+
   if (!identity || mode === "chip") {
     const text = identity ? `${base} · ${identityText(identity.line)}` : base;
     return (
       <div
         ref={setEl}
-        className={`focus-chip${identity ? " expandable" : ""}`}
+        className={`focus-chip${identity ? " expandable" : ""}${target ? " followable" : ""}`}
         title={identity ? "open the card" : undefined}
         onClick={identity ? () => setFocusCard("card") : undefined}
       >
+        {followButton}
         {text}
         {identity && <span className="fc-toggle">▴</span>}
       </div>
     );
   }
 
-  const { line, target, inherited } = identity;
+  const { line, target: part, inherited } = identity;
   const specs = headlineSpecs(line, 4);
   const relation = relationTitle(identity);
   const subtitle = inherited
@@ -105,6 +125,7 @@ export function FocusCard() {
           </div>
           <IdLine line={line} />
         </div>
+        {followButton}
         <button className="fc-fold" title="fold to the chip (Esc)" onClick={() => setFocusCard("chip")}>
           ▾
         </button>
@@ -114,7 +135,7 @@ export function FocusCard() {
       )}
       <div className="fc-foot">
         <span className="fc-chips">
-          <StateChips line={line} target={target} info={info} />
+          <StateChips line={line} target={part} info={info} />
           <span className="muted">{base}</span>
         </span>
         <a

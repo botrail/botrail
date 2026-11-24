@@ -352,17 +352,36 @@ pub struct Frame {
 }
 
 /// A link-obstacle pair whose contact is process-intended — a milling
-/// cutter in its stock. The pair is excused from collision checking,
-/// planning validity, and the min-distance metric; toolpath *rapids*
-/// deliberately ignore the exemption (while not cutting, all contact is
-/// forbidden — see `toolpath`). Keyed by obstacle name so it survives
-/// the enabled-filtering and obstacle edits.
+/// cutter in its stock, a chuck's jaws on the part they close on. The pair
+/// is excused from collision checking, planning validity, and the
+/// min-distance metric; toolpath *rapids* deliberately ignore the
+/// exemption (while not cutting, all contact is forbidden — see
+/// `toolpath`). It holds wherever the obstacle is: standing in the cell,
+/// or carried — by this robot or by another machine (the part on an
+/// ejector that the jaws take over). Keyed by obstacle name so it
+/// survives the enabled-filtering and obstacle edits.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AllowedContact {
     pub robot: usize,
     pub link: usize,
     pub obstacle: String,
 }
+
+/// The declared contacts with their obstacles found: `(robot, link,
+/// obstacle)` for a link's, `(object, obstacle)` for a carried part's
+/// with what it is fitted to (the ones declared without a window), and
+/// every such fitting with its place in the declared list (`fitted`:
+/// `(object, obstacle, k)`, for the window).
+#[derive(Debug, Clone, Default)]
+struct ContactIndex {
+    links: Vec<(usize, usize, usize)>,
+    objects: Vec<(usize, usize)>,
+    fitted: Vec<(usize, usize, usize)>,
+}
+
+/// An obstacle that is not in the query asked about (see
+/// [`Scene::query_slots`]).
+const NOT_IN_QUERY: usize = usize::MAX;
 
 /// A carried object allowed to meet an obstacle while it is attached — the
 /// part being *fitted*: a screw in the hole it is driven into, a cover on
@@ -515,6 +534,10 @@ pub struct Scene {
     inter_acm: InterRobotAcm,
     obstacles: Vec<Obstacle>,
     obstacle_colliders: Vec<ObstacleCollider>,
+    /// Where each obstacle is in `obstacles`, by name: what every tick of a
+    /// bake asks for what is carried and what was declared, and a line's
+    /// worth of obstacles is too many to look through each time.
+    obstacle_lookup: std::collections::HashMap<String, usize>,
     attachments: Vec<Attachment>,
     /// Grasps that follow coils (`bind_grasp`).
     grasp_bindings: Vec<grasp::GraspBinding>,
@@ -548,6 +571,10 @@ pub struct Scene {
     toolpath_marks: Vec<(String, Vec<PathMark>)>,
     allowed_contacts: Vec<AllowedContact>,
     allowed_object_contacts: Vec<AllowedObjectContact>,
+    /// The declared contacts by obstacle index — what every tick of a bake
+    /// asks of what is carried. Built on first use, dropped wherever the
+    /// obstacles or the declarations change (`forget_contact_index`).
+    contact_index: std::sync::OnceLock<ContactIndex>,
     /// Spray applicators by name — the calibrated footprints brushes refer
     /// to. Authoring data, like toolpaths.
     applicators: Vec<(String, coat::Applicator)>,
@@ -596,6 +623,7 @@ impl Scene {
             inter_acm: InterRobotAcm::default(),
             obstacles: Vec::new(),
             obstacle_colliders: Vec::new(),
+            obstacle_lookup: std::collections::HashMap::new(),
             attachments: Vec::new(),
             grasp_bindings: Vec::new(),
             motions: Vec::new(),
@@ -618,6 +646,7 @@ impl Scene {
             toolpath_marks: Vec::new(),
             allowed_contacts: Vec::new(),
             allowed_object_contacts: Vec::new(),
+            contact_index: std::sync::OnceLock::new(),
             applicators: Vec::new(),
             brushes: Vec::new(),
             io: iomap::IoMap::default(),
@@ -1401,14 +1430,22 @@ impl Scene {
         &self,
         name: &str,
     ) -> Option<(&Obstacle, &ObstacleCollider)> {
-        let index = self.obstacles.iter().position(|o| o.name == name)?;
+        let index = self.obstacle_at(name)?;
         Some((&self.obstacles[index], &self.obstacle_colliders[index]))
     }
 
+    /// Where the obstacle `name` is in `obstacles`.
+    pub(crate) fn obstacle_at(&self, name: &str) -> Option<usize> {
+        self.obstacle_lookup.get(name).copied()
+    }
+
+    /// The obstacle `name`.
+    pub(crate) fn obstacle_named(&self, name: &str) -> Option<&Obstacle> {
+        self.obstacle_at(name).map(|i| &self.obstacles[i])
+    }
+
     fn obstacle_index(&self, name: &str) -> Result<usize, SceneError> {
-        self.obstacles
-            .iter()
-            .position(|o| o.name == name)
+        self.obstacle_at(name)
             .ok_or_else(|| SceneError::UnknownObstacle(name.to_string()))
     }
 
@@ -1441,6 +1478,9 @@ impl Scene {
         let collider = ObstacleCollider::from_geometry(&geometry)
             .map_err(|e| SceneError::UnsupportedGeometry(e.to_string()))?;
         let name = self.unique_name(name);
+        self.obstacle_lookup
+            .insert(name.clone(), self.obstacles.len());
+        self.forget_contact_index();
         self.obstacles.push(Obstacle {
             visual_asset: None,
             name: name.clone(),
@@ -1472,6 +1512,9 @@ impl Scene {
         let mut names = Vec::with_capacity(batch.len());
         for (spec, collider) in batch.into_iter().zip(colliders) {
             let name = self.unique_name(&spec.name);
+            self.obstacle_lookup
+                .insert(name.clone(), self.obstacles.len());
+            self.forget_contact_index();
             self.obstacles.push(Obstacle {
                 visual_asset: spec.visual_asset,
                 name: name.clone(),
@@ -1503,6 +1546,9 @@ impl Scene {
         collider: ObstacleCollider,
     ) -> String {
         let name = self.unique_name(name);
+        self.obstacle_lookup
+            .insert(name.clone(), self.obstacles.len());
+        self.forget_contact_index();
         self.obstacles.push(Obstacle {
             visual_asset: None,
             name: name.clone(),
@@ -1525,6 +1571,13 @@ impl Scene {
         let index = self.obstacle_index(name)?;
         self.obstacles.remove(index);
         self.obstacle_colliders.remove(index);
+        self.obstacle_lookup = self
+            .obstacles
+            .iter()
+            .enumerate()
+            .map(|(i, o)| (o.name.clone(), i))
+            .collect();
+        self.forget_contact_index();
         self.attachments.retain(|a| a.object != name);
         self.prune_parts();
         self.prune_scenery_joints();
@@ -1927,7 +1980,7 @@ impl Scene {
     /// dropped.
     pub fn set_attachments(&mut self, attachments: Vec<Attachment>) {
         let known = |a: &Attachment| {
-            self.obstacles.iter().any(|o| o.name == a.object)
+            self.obstacle_at(&a.object).is_some()
                 && a.robot < self.robots.len()
                 && a.link < self.robots[a.robot].model.links.len()
         };
@@ -1946,7 +1999,7 @@ impl Scene {
             .map(|r| self.link_poses_for(r))
             .collect();
         for att in &self.attachments {
-            if let Some(i) = self.obstacles.iter().position(|o| o.name == att.object) {
+            if let Some(i) = self.obstacle_at(&att.object) {
                 self.obstacles[i].pose = poses[att.robot][att.link] * att.grasp;
             }
         }
@@ -1958,7 +2011,7 @@ impl Scene {
     /// down a number measured from one revision of the mesh — ask the
     /// geometry where its underside is and lift it to the pallet.
     pub fn obstacle_bounds(&self, name: &str) -> Option<([f64; 3], [f64; 3])> {
-        let i = self.obstacles.iter().position(|o| o.name == name)?;
+        let i = self.obstacle_at(name)?;
         self.obstacle_colliders[i].aabb(&self.obstacles[i].pose)
     }
 
@@ -1970,13 +2023,14 @@ impl Scene {
     fn obstacle_query(&self) -> (Vec<(Isometry3<f64>, &ObstacleCollider)>, Vec<usize>) {
         let mut query = Vec::new();
         let mut map = Vec::new();
+        let attached = self.attached_mask();
         for (i, (o, c)) in self
             .obstacles
             .iter()
             .zip(&self.obstacle_colliders)
             .enumerate()
         {
-            if o.enabled && !self.is_attached(&o.name) {
+            if o.enabled && !attached[i] {
                 query.push((o.pose, c));
                 map.push(i);
             }
@@ -1990,7 +2044,7 @@ impl Scene {
         let mut query = Vec::new();
         let mut map = Vec::new();
         for att in &self.attachments {
-            let Some(i) = self.obstacles.iter().position(|o| o.name == att.object) else {
+            let Some(i) = self.obstacle_at(&att.object) else {
                 continue;
             };
             if !self.obstacles[i].enabled {
@@ -2104,12 +2158,135 @@ impl Scene {
     pub fn check_cross_robot_collisions(&self) -> Vec<CollisionPair> {
         let poses = self.all_link_poses();
         let (attached, attached_map) = self.attached_query();
+        let mut allowance = botrail_collide::ContactAllowance::default();
+        self.carried_allowance_into(&mut allowance, &attached_map);
         let pairs = botrail_collide::check_cross_robot(
             &self.robot_queries(&poses),
             &self.inter_acm,
             &attached,
+            &allowance,
         );
         Self::remap_obstacle_ids(pairs, &[], &attached_map)
+    }
+
+    /// The declared contacts whose obstacle is being carried (`attached_map`:
+    /// attached query index -> obstacle index): a link's with a part stays
+    /// excused while the part rides a link — its own robot's or another
+    /// machine's — and so does a carried part's with what it is fitted
+    /// to, where that is carried too.
+    fn carried_allowance_into(
+        &self,
+        allowance: &mut botrail_collide::ContactAllowance,
+        attached_map: &[usize],
+    ) {
+        if attached_map.is_empty() {
+            return;
+        }
+        // Which carried thing each obstacle is, if it is carried: a cell
+        // declares hundreds of contacts and carries a few things, and
+        // this is asked every tick.
+        const FREE: usize = usize::MAX;
+        let mut carried = vec![FREE; self.obstacles.len()];
+        for (k, &m) in attached_map.iter().enumerate() {
+            carried[m] = k;
+        }
+        let index = self.contact_index();
+        for &(robot, link, obstacle) in &index.links {
+            if carried[obstacle] != FREE {
+                allowance.allow_carried(robot, link, carried[obstacle]);
+            }
+        }
+        // A part fitted to something that is carried too — the fixture on
+        // a machine's table. A window is a line in the world, so only a
+        // fitting declared without one follows what it was declared for.
+        for &(object, obstacle) in &index.objects {
+            if carried[object] != FREE && carried[obstacle] != FREE {
+                allowance.allow_carried_objects(carried[object], carried[obstacle]);
+            }
+        }
+    }
+
+    /// The declared contacts with their obstacles found (see
+    /// [`ContactIndex`]), built once and kept until something changes.
+    fn contact_index(&self) -> &ContactIndex {
+        self.contact_index.get_or_init(|| ContactIndex {
+            links: self
+                .allowed_contacts
+                .iter()
+                .filter_map(|c| Some((c.robot, c.link, self.obstacle_at(&c.obstacle)?)))
+                .collect(),
+            objects: self
+                .allowed_object_contacts
+                .iter()
+                .filter(|c| c.window.is_none())
+                .filter_map(|c| {
+                    Some((self.obstacle_at(&c.object)?, self.obstacle_at(&c.obstacle)?))
+                })
+                .collect(),
+            fitted: self
+                .allowed_object_contacts
+                .iter()
+                .enumerate()
+                .filter_map(|(k, c)| {
+                    Some((
+                        self.obstacle_at(&c.object)?,
+                        self.obstacle_at(&c.obstacle)?,
+                        k,
+                    ))
+                })
+                .collect(),
+        })
+    }
+
+    /// Where each obstacle stands in a query (`map`: query index ->
+    /// obstacle index) — the map read the other way, [`NOT_IN_QUERY`] for
+    /// an obstacle the query leaves out. A line declares thousands of
+    /// contacts and asks every tick: each is then two look-ups, not a
+    /// search of the query.
+    fn query_slots(&self, map: &[usize]) -> Vec<usize> {
+        let mut slots = vec![NOT_IN_QUERY; self.obstacles.len()];
+        for (k, &m) in map.iter().enumerate() {
+            if slots[m] == NOT_IN_QUERY {
+                slots[m] = k;
+            }
+        }
+        slots
+    }
+
+    /// Which obstacles ride a link, by obstacle index.
+    fn attached_mask(&self) -> Vec<bool> {
+        let mut mask = vec![false; self.obstacles.len()];
+        for a in &self.attachments {
+            if let Some(i) = self.obstacle_at(&a.object) {
+                mask[i] = true;
+            }
+        }
+        mask
+    }
+
+    /// The link contacts declared for the obstacles of a query (`slots`,
+    /// see [`Scene::query_slots`]) — `robot`'s only, as robot 0 of a
+    /// query of its own, or every robot's.
+    fn link_allowance_into(
+        &self,
+        allowance: &mut botrail_collide::ContactAllowance,
+        slots: &[usize],
+        only: Option<usize>,
+    ) {
+        for &(robot, link, obstacle) in &self.contact_index().links {
+            if slots[obstacle] == NOT_IN_QUERY {
+                continue;
+            }
+            match only {
+                None => allowance.allow(robot, link, slots[obstacle]),
+                Some(r) if r == robot => allowance.allow(0, link, slots[obstacle]),
+                Some(_) => {}
+            }
+        }
+    }
+
+    fn forget_contact_index(&mut self) {
+        self.contact_index = std::sync::OnceLock::new();
     }
 
     /// What a robot riding a travelling vehicle touches in the environment
@@ -2132,13 +2309,19 @@ impl Scene {
         }];
         let mut obstacles = Vec::new();
         let mut map = Vec::new();
+        let mut left_out = self.attached_mask();
+        for name in carried {
+            if let Some(i) = self.obstacle_at(name) {
+                left_out[i] = true;
+            }
+        }
         for (i, (o, c)) in self
             .obstacles
             .iter()
             .zip(&self.obstacle_colliders)
             .enumerate()
         {
-            if o.enabled && !self.is_attached(&o.name) && !carried.iter().any(|n| n == &o.name) {
+            if o.enabled && !left_out[i] {
                 obstacles.push((o.pose, c));
                 map.push(i);
             }
@@ -2149,7 +2332,7 @@ impl Scene {
             if att.robot != robot {
                 continue;
             }
-            let Some(i) = self.obstacles.iter().position(|o| o.name == att.object) else {
+            let Some(i) = self.obstacle_at(&att.object) else {
                 continue;
             };
             if !self.obstacles[i].enabled {
@@ -2165,22 +2348,9 @@ impl Scene {
             attached_map.push(i);
         }
         let mut allowance = botrail_collide::ContactAllowance::default();
-        for contact in &self.allowed_contacts {
-            if contact.robot != robot {
-                continue;
-            }
-            let Some(orig) = self
-                .obstacles
-                .iter()
-                .position(|o| o.name == contact.obstacle)
-            else {
-                continue;
-            };
-            if let Some(filtered) = map.iter().position(|&m| m == orig) {
-                allowance.allow(0, contact.link, filtered);
-            }
-        }
-        self.object_allowance_into(&mut allowance, &attached_map, &map);
+        let slots = self.query_slots(&map);
+        self.link_allowance_into(&mut allowance, &slots, Some(robot));
+        self.object_allowance_into(&mut allowance, &attached_map, &slots);
         botrail_collide::check_against_obstacles(&queries, &obstacles, &attached, &allowance)
             .into_iter()
             .filter_map(|pair| {
@@ -2212,35 +2382,22 @@ impl Scene {
             link_poses: &poses,
             acm: &r.acm,
         }];
-        let mut obstacles = Vec::new();
-        let mut map = Vec::new();
-        for (i, (o, c)) in self
-            .obstacles
+        // The named ones, in the scene's order: found by name, not by
+        // looking at every obstacle for each (a vehicle crossing a line
+        // asks this of every robot, every tick it moves).
+        let mut map: Vec<usize> = names
             .iter()
-            .zip(&self.obstacle_colliders)
-            .enumerate()
-        {
-            if o.enabled && !self.is_attached(&o.name) && names.iter().any(|n| n == &o.name) {
-                obstacles.push((o.pose, c));
-                map.push(i);
-            }
-        }
+            .filter_map(|n| self.obstacle_at(n))
+            .filter(|&i| self.obstacles[i].enabled && !self.is_attached(&self.obstacles[i].name))
+            .collect();
+        map.sort_unstable();
+        map.dedup();
+        let obstacles: Vec<_> = map
+            .iter()
+            .map(|&i| (self.obstacles[i].pose, &self.obstacle_colliders[i]))
+            .collect();
         let mut allowance = botrail_collide::ContactAllowance::default();
-        for contact in &self.allowed_contacts {
-            if contact.robot != robot {
-                continue;
-            }
-            let Some(orig) = self
-                .obstacles
-                .iter()
-                .position(|o| o.name == contact.obstacle)
-            else {
-                continue;
-            };
-            if let Some(filtered) = map.iter().position(|&m| m == orig) {
-                allowance.allow(0, contact.link, filtered);
-            }
-        }
+        self.link_allowance_into(&mut allowance, &self.query_slots(&map), Some(robot));
         botrail_collide::check_against_obstacles(&queries, &obstacles, &[], &allowance)
             .into_iter()
             .filter_map(|pair| {
@@ -2278,6 +2435,7 @@ impl Scene {
         };
         if !self.allowed_contacts.contains(&entry) {
             self.allowed_contacts.push(entry);
+            self.forget_contact_index();
         }
         Ok(())
     }
@@ -2289,6 +2447,7 @@ impl Scene {
         link: usize,
         obstacle: &str,
     ) -> bool {
+        self.forget_contact_index();
         let before = self.allowed_contacts.len();
         self.allowed_contacts
             .retain(|c| !(c.robot == robot && c.link == link && c.obstacle == obstacle));
@@ -2301,6 +2460,7 @@ impl Scene {
 
     pub fn set_allowed_contacts(&mut self, contacts: Vec<AllowedContact>) {
         self.allowed_contacts = contacts;
+        self.forget_contact_index();
     }
 
     /// Lets the obstacle `object`, while it is carried, meet `obstacle` —
@@ -2331,6 +2491,7 @@ impl Scene {
             obstacle: obstacle.to_string(),
             window,
         };
+        self.forget_contact_index();
         match self
             .allowed_object_contacts
             .iter_mut()
@@ -2344,6 +2505,7 @@ impl Scene {
 
     /// Removes an allowed object contact; `false` when it was not present.
     pub fn disallow_object_obstacle_contact(&mut self, object: &str, obstacle: &str) -> bool {
+        self.forget_contact_index();
         let before = self.allowed_object_contacts.len();
         self.allowed_object_contacts
             .retain(|c| !(c.object == object && c.obstacle == obstacle));
@@ -2356,36 +2518,32 @@ impl Scene {
 
     pub fn set_allowed_object_contacts(&mut self, contacts: Vec<AllowedObjectContact>) {
         self.allowed_object_contacts = contacts;
+        self.forget_contact_index();
     }
 
     /// Adds the object allowances to a query's `allowance`: every declared
     /// pair whose object is among the attached colliders (`attached_map`:
     /// query index -> obstacle index) and whose obstacle is among the
-    /// queried ones (`obstacle_map`, the same way).
+    /// queried ones (`slots`, the query's map read the other way — see
+    /// [`Scene::query_slots`]).
     fn object_allowance_into(
         &self,
         allowance: &mut botrail_collide::ContactAllowance,
         attached_map: &[usize],
-        obstacle_map: &[usize],
+        slots: &[usize],
     ) {
-        for contact in &self.allowed_object_contacts {
-            let Some(object) = self.obstacles.iter().position(|o| o.name == contact.object) else {
-                continue;
-            };
-            let Some(obstacle) = self
-                .obstacles
-                .iter()
-                .position(|o| o.name == contact.obstacle)
-            else {
-                continue;
-            };
-            let (Some(att), Some(obs)) = (
-                attached_map.iter().position(|&m| m == object),
-                obstacle_map.iter().position(|&m| m == obstacle),
-            ) else {
-                continue;
-            };
-            allowance.allow_object(att, obs, contact.window);
+        if attached_map.is_empty() {
+            return;
+        }
+        let carried = self.query_slots(attached_map);
+        for &(object, obstacle, k) in &self.contact_index().fitted {
+            if carried[object] != NOT_IN_QUERY && slots[obstacle] != NOT_IN_QUERY {
+                allowance.allow_object(
+                    carried[object],
+                    slots[obstacle],
+                    self.allowed_object_contacts[k].window,
+                );
+            }
         }
     }
 
@@ -2474,19 +2632,10 @@ impl Scene {
         let mut allowance = botrail_collide::ContactAllowance::default();
         allowance.slack = self.collision_slack;
         routes.allow_into(&mut allowance, map.len());
-        self.object_allowance_into(&mut allowance, attached_map, map);
-        for contact in &self.allowed_contacts {
-            let Some(orig) = self
-                .obstacles
-                .iter()
-                .position(|o| o.name == contact.obstacle)
-            else {
-                continue;
-            };
-            if let Some(filtered) = map.iter().position(|&m| m == orig) {
-                allowance.allow(contact.robot, contact.link, filtered);
-            }
-        }
+        let slots = self.query_slots(map);
+        self.object_allowance_into(&mut allowance, attached_map, &slots);
+        self.carried_allowance_into(&mut allowance, attached_map);
+        self.link_allowance_into(&mut allowance, &slots, None);
         allowance
     }
 
@@ -2655,9 +2804,13 @@ impl Scene {
     }
 
     /// [`Scene::is_state_valid_for`] with the allowed-contact exemptions
-    /// suspended — every link-obstacle pair counts. Toolpath rapids use
-    /// this: a cutter through the stock while *not* cutting is a crash,
-    /// however allowed the pair is during feed.
+    /// suspended — every link-obstacle pair of this robot counts.
+    /// Toolpath rapids use this: a cutter through the stock while *not*
+    /// cutting is a crash, however allowed the pair is during feed. As
+    /// there, only the pairs that involve this robot — its links, what it
+    /// carries — count: a contact declared for another machine (its base
+    /// on its stand, a platen on its tie bars) stands as it did before
+    /// this arm moved, and is not its crash.
     pub fn is_state_valid_strict_for(&self, robot: usize, q: &[f64]) -> bool {
         let model = &self.robots[robot].model;
         if q.len() != model.dof() {
@@ -2670,11 +2823,19 @@ impl Scene {
                 Some((lo, hi)) => *v >= lo - 1e-9 && *v <= hi + 1e-9,
                 None => true,
             });
-        within
-            && self
-                .collisions_at_impl(robot, q, false)
-                .map(|c| c.is_empty())
-                .unwrap_or(false)
+        if !within {
+            return false;
+        }
+        let carried = self.carried_by(robot, None);
+        let involves = |id: &ColliderId| match id {
+            ColliderId::Link { robot: r, .. } => *r == robot,
+            ColliderId::Obstacle(k) => carried.contains(k),
+            ColliderId::Attached(_) | ColliderId::Route(_) => false,
+        };
+        match self.collisions_at_impl(robot, q, false) {
+            Ok(pairs) => !pairs.iter().any(|p| involves(&p.a) || involves(&p.b)),
+            Err(_) => false,
+        }
     }
 
     /// Minimum robot-obstacle distance over every robot (0 when colliding);
@@ -3009,6 +3170,35 @@ impl Scene {
     pub fn is_nc_machine(&self, robot: usize) -> bool {
         let name = &self.robots[robot].name;
         self.nc_machines.iter().any(|m| &m.robot == name)
+    }
+
+    /// Whether robot `robot` is the mechanism of a machine rather than an
+    /// arm: a machine tool's axes, or a mechanism that stands inside a
+    /// group pinned as a machine (a part of category `machine.*` or
+    /// `machine_tool.*` — a die casting machine's platen, ejector and
+    /// plunger, under `<machine>/axes`). It then has no controller box of
+    /// its own, no reach to draw and no line of its own on the bill, and
+    /// is driven by whichever host runs the machine's program.
+    pub fn is_machine_mechanism(&self, robot: usize) -> bool {
+        self.is_machine_mechanism_named(&self.robots[robot].name)
+    }
+
+    /// [`Scene::is_machine_mechanism`] by the robot's name.
+    pub fn is_machine_mechanism_named(&self, name: &str) -> bool {
+        if self.nc_machines.iter().any(|m| m.robot == name) {
+            return true;
+        }
+        self.parts.iter().any(|entry| {
+            entry.kind == part::PartTargetKind::Group
+                && name
+                    .strip_prefix(entry.target.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+                && entry
+                    .part
+                    .category
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with("machine.") || c.starts_with("machine_tool."))
+        })
     }
 
     fn nc_machine_mut(&mut self, robot: &str) -> Result<&mut nc::NcMachine, nc::NcError> {
@@ -4225,6 +4415,132 @@ mod tests {
             (scene.obstacles()[0].pose.translation.vector - Vector3::new(3.0, 0.1, 0.5)).norm()
                 < 1e-9
         );
+    }
+
+    /// The hand-over: a part one machine carries, another's jaws close on.
+    /// Declared for the jaws, the pair is excused while the part is still
+    /// held by the first — in the full check, in the cross-robot check
+    /// the scan tick runs, and as a valid state for either — and it is a
+    /// collision between two robots without the declaration.
+    #[test]
+    fn a_declared_contact_holds_while_another_robot_carries_the_part() {
+        let mut scene = sample_scene();
+        let model = scene.robot().clone();
+        scene.add_robot(model, None, iso(0.3, 0.0, 0.0));
+        // A bar on robot 0's upper link, long enough to reach robot 1's.
+        scene
+            .add_obstacle(
+                "bar",
+                Geometry::Box {
+                    size: Vector3::new(0.3, 0.02, 0.02),
+                },
+                iso(0.15, 0.0, 0.5),
+            )
+            .unwrap();
+        scene.attach_obstacle_to(0, "bar", Some("b"), None).unwrap();
+        let met = vec![CollisionPair {
+            a: link_id(1, 1),
+            b: ColliderId::Obstacle(0),
+        }];
+        assert_eq!(scene.check_cross_robot_collisions(), met);
+        assert_eq!(scene.check_collisions(), met);
+        assert!(!scene.is_state_valid_for(1, &[0.0]));
+
+        scene.allow_link_obstacle_contact(1, 1, "bar").unwrap();
+        assert!(scene.check_cross_robot_collisions().is_empty());
+        assert!(scene.check_collisions().is_empty());
+        assert!(scene.is_state_valid_for(1, &[0.0]));
+        assert!(scene.is_state_valid_for(0, &[0.0]));
+
+        // The declaration is the pair's: withdrawn, the contact counts again.
+        assert!(scene.disallow_link_obstacle_contact(1, 1, "bar"));
+        assert_eq!(scene.check_cross_robot_collisions(), met);
+    }
+
+    /// What is declared is found by name whatever else comes and goes: an
+    /// obstacle removed from before the carried one moves it up the list,
+    /// and one added after a check is known to the next.
+    #[test]
+    fn a_declared_contact_follows_its_obstacle_through_the_list() {
+        let mut scene = sample_scene();
+        let model = scene.robot().clone();
+        scene.add_robot(model, None, iso(0.3, 0.0, 0.0));
+        let bar = Geometry::Box {
+            size: Vector3::new(0.3, 0.02, 0.02),
+        };
+        scene
+            .add_obstacle("spare", bar.clone(), iso(5.0, 0.0, 0.5))
+            .unwrap();
+        scene
+            .add_obstacle("bar", bar.clone(), iso(0.15, 0.0, 0.5))
+            .unwrap();
+        scene.attach_obstacle_to(0, "bar", Some("b"), None).unwrap();
+        scene.allow_link_obstacle_contact(1, 1, "bar").unwrap();
+        assert!(scene.check_cross_robot_collisions().is_empty());
+        assert_eq!(scene.obstacle_at("bar"), Some(1));
+        // The one before it goes: the bar is first now, and still excused.
+        scene.remove_obstacle("spare").unwrap();
+        assert_eq!(scene.obstacle_at("bar"), Some(0));
+        assert_eq!(scene.obstacle_at("spare"), None);
+        assert!(scene.check_cross_robot_collisions().is_empty());
+        // A second bar, carried the same way and not declared, is met —
+        // and excused once it is.
+        scene
+            .add_obstacle("bar2", bar, iso(0.15, 0.0, 0.5))
+            .unwrap();
+        scene
+            .attach_obstacle_to(0, "bar2", Some("b"), None)
+            .unwrap();
+        assert_eq!(
+            scene.check_cross_robot_collisions(),
+            vec![CollisionPair {
+                a: link_id(1, 1),
+                b: ColliderId::Obstacle(1),
+            }]
+        );
+        scene.allow_link_obstacle_contact(1, 1, "bar2").unwrap();
+        assert!(scene.check_cross_robot_collisions().is_empty());
+        // A name is taken once: the next of the same is numbered.
+        let again = scene
+            .add_obstacle(
+                "bar",
+                Geometry::Box {
+                    size: Vector3::new(0.1, 0.1, 0.1),
+                },
+                iso(9.0, 0.0, 0.5),
+            )
+            .unwrap();
+        assert_eq!(again, "bar_2");
+        assert_eq!(scene.obstacle_at("bar_2"), Some(2));
+    }
+
+    /// A toolpath's rapid suspends the contacts declared for the arm that
+    /// runs it — and only that arm's: another machine's declared contact
+    /// stands, and is not this arm's crash.
+    #[test]
+    fn a_strict_state_counts_only_the_robots_own_contacts() {
+        let mut scene = sample_scene();
+        let model = scene.robot().clone();
+        scene.add_robot(model, None, iso(2.0, 0.0, 0.0));
+        // A block through robot 1's upper link: declared, as a base on its
+        // stand is.
+        scene
+            .add_obstacle(
+                "stand",
+                Geometry::Box {
+                    size: Vector3::new(0.1, 0.1, 0.1),
+                },
+                iso(2.0, 0.0, 0.5),
+            )
+            .unwrap();
+        assert!(!scene.is_state_valid_for(1, &[0.0]));
+        scene.allow_link_obstacle_contact(1, 1, "stand").unwrap();
+        assert!(scene.is_state_valid_for(1, &[0.0]));
+        // Suspended for the robot it was declared for; none of robot 0's
+        // business either way.
+        assert!(!scene.is_state_valid_strict_for(1, &[0.0]));
+        assert!(scene.is_state_valid_strict_for(0, &[0.0]));
+        assert!(scene.is_state_valid_for(0, &[0.0]));
     }
 
     #[test]

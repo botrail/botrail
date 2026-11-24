@@ -546,12 +546,12 @@ pub fn bake(scene: &Scene, timeline: &SequenceTimeline, pass: &RopePass) -> Resu
             return Err(invalid(format!("disabled obstacle {name}")));
         }
         let object = wire.objects.iter().find(|o| o.name == *name);
-        if object.is_some_and(|o| o.visible.iter().any(|v| !v)) {
+        if object.is_some_and(|o| o.visible.iter().any(|v| !v) || !o.shown.is_empty()) {
             return Err(invalid(format!(
                 "obstacle {name} has visibility/stow transitions; not supported"
             )));
         }
-        let times = wire
+        let mut times = wire
             .robots
             .first()
             .map(|r| on_clock(&r.trajectory.times, timeline.duration))
@@ -561,26 +561,32 @@ pub fn bake(scene: &Scene, timeline: &SequenceTimeline, pass: &RopePass) -> Resu
                     .map(|k| timeline.duration * k as f64 / n as f64)
                     .collect()
             });
-        let poses = if let Some(o) = object {
-            if o.poses.len() == 1 {
-                vec![
-                    PoseData {
-                        position: o.poses[0].position,
-                        quaternion: o.poses[0].quaternion
-                    };
-                    times.len()
-                ]
-            } else {
-                o.poses
-                    .iter()
-                    .map(|p| PoseData {
-                        position: p.position,
-                        quaternion: p.quaternion,
-                    })
-                    .collect()
+        let pose = |p: &botrail_scene::wire::PoseMsg| PoseData {
+            position: p.position,
+            quaternion: p.quaternion,
+        };
+        let poses = match object {
+            // One pose: it never moves.
+            Some(o) if o.poses.len() == 1 && o.at.is_empty() => {
+                vec![pose(&o.poses[0]); times.len()]
             }
-        } else {
-            vec![PoseData::from_iso(&obstacle.pose); times.len()]
+            // The sparse form — the ends of every rest and every sample it
+            // moves at — is a clock of its own: between two of its samples
+            // the obstacle is where a straight line between them has it.
+            Some(o) if !o.at.is_empty() => {
+                let listed =
+                    o.at.iter()
+                        .map(|&k| times.get(k as usize).copied())
+                        .collect::<Option<Vec<f64>>>()
+                        .filter(|listed| listed.len() == o.poses.len())
+                        .ok_or_else(|| {
+                            invalid(format!("obstacle {name}: a track off the timeline's grid"))
+                        })?;
+                times = listed;
+                o.poses.iter().map(pose).collect()
+            }
+            Some(o) => o.poses.iter().map(pose).collect(),
+            None => vec![PoseData::from_iso(&obstacle.pose); times.len()],
         };
         let shapes = if collides {
             scene.obstacle_colliders()[i]

@@ -43,6 +43,7 @@ import {
   type PlaybackTracks,
 } from "./playback";
 import { appendTracks, forgetLive } from "./playback";
+import { initialFollow, type Point } from "./follow";
 import { applySample } from "./playbackRig";
 import { hasTarget, indexBom, type BomIndex } from "./partIdentity";
 import type { HoverTarget } from "./hoverChip";
@@ -68,6 +69,15 @@ function initialFocusCard(): FocusCardMode {
     return localStorage.getItem(FOCUS_CARD_KEY) === "chip" ? "chip" : "card";
   } catch {
     return "card";
+  }
+}
+
+/** The thing the launch link asks the view to stay on (`?follow=`). */
+function launchFollow(): string | null {
+  try {
+    return initialFollow(window.location.search);
+  } catch {
+    return null;
   }
 }
 
@@ -617,6 +627,14 @@ export interface StudioState {
   playbackSpeed: number;
   /** Restart from 0 when the end is reached. */
   playbackLoop: boolean;
+  /** The thing the orbit view stays on — an obstacle's name or a robot's
+   * — or `null`: the view moves as it moves (`FollowCamera`). */
+  follow: string | null;
+  /** Where the eye was last asked to stand from the followed thing
+   * (`setFollow(name, offset)`), and a count of the askings: each puts
+   * the view there once, and it is the viewer's again from then on. */
+  followOffset: Point | null;
+  followView: number;
   /** Robot name -> link poses shown instead of the live state (playback). */
   overridePoses: Record<string, PoseMsg[]> | null;
   /** Robot name -> joint-space playback override (USD robots, client FK). */
@@ -958,6 +976,10 @@ export interface StudioState {
   seek: (t: number) => void;
   setPlaybackSpeed: (speed: number) => void;
   setPlaybackLoop: (loop: boolean) => void;
+  /** Keeps the view on `name` (an obstacle or a robot) as it moves, or
+   * lets go with `null`. With `offset` the eye is put that far from it
+   * (world metres); without, it stays where it was from its target. */
+  setFollow: (name: string | null, offset?: Point) => void;
   /** Ends playback and returns the display to the live state. */
   stopPlayback: () => void;
   setDroppedStage: (stage: { data: ArrayBuffer; name: string } | null) => void;
@@ -993,6 +1015,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   playbackEpoch: 0,
   playbackSpeed: 1,
   playbackLoop: false,
+  follow: launchFollow(),
+  followOffset: null,
+  followView: 0,
   overridePoses: null,
   overrideJoints: null,
   overrideBases: null,
@@ -1947,6 +1972,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   },
   setPlaybackSpeed: (speed) => set({ playbackSpeed: speed }),
   setPlaybackLoop: (loop) => set({ playbackLoop: loop }),
+  setFollow: (name, offset) =>
+    set((s) =>
+      offset
+        ? { follow: name, followOffset: offset, followView: s.followView + 1 }
+        : { follow: name },
+    ),
   stopPlayback: () =>
     set({
       playing: false,

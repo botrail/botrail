@@ -131,3 +131,34 @@ def test_allowed_object_contact_admits_a_carried_part_within_its_window(scene: b
     assert not back.in_collision()
     back.disallow_object_obstacle_contact("held", "wall")
     assert back.in_collision()
+
+
+def test_a_declared_contact_holds_where_the_mate_is_carried_too(scene: bt.Scene) -> None:
+    """The fixture bolted to a machine's table that an arm sets its part
+    down in: both are carried, by two machines, and the contact declared
+    between them is still the one that was meant."""
+    held_at = _held_position(scene)
+    scene.add_box("held", (0.04, 0.04, 0.04), held_at)
+    scene.attach("held")
+    scene.add_box("nest", (0.04, 0.04, 0.04), (held_at[0], held_at[1], held_at[2] + 0.03))
+    # The other machine, well clear of the arm: what it carries is the nest.
+    scene.add_robot(bt.Robot.from_urdf(EXAMPLES / "assets" / "simple_arm.urdf"), name="table",
+                    base_position=(3.0, 0.0, 0.0))
+    met = lambda: {name for pair in scene.check_collisions() for _, name in pair}  # noqa: E731
+    assert {"held", "nest"} <= met()
+    scene.allow_object_obstacle_contact("held", "nest")
+    assert not scene.in_collision()
+    # The nest rides the other machine now: declared, the two still meet.
+    scene.attach("nest", robot="table")
+    assert not scene.in_collision()
+    # Not declared, what one machine carries into what another carries is a collision.
+    scene.disallow_object_obstacle_contact("held", "nest")
+    assert {"held", "nest"} <= met()
+    # A window is a place in the cell, and a carried mate has none: only
+    # the contact declared without one goes with it.
+    axis = ((held_at[0], held_at[1], held_at[2] + 0.03), (0.0, 0.0, 1.0), 0.001, 0.02)
+    scene.allow_object_obstacle_contact("held", "nest", window=axis)
+    assert {"held", "nest"} <= met()
+    scene.detach("nest")
+    assert not scene.in_collision()
+

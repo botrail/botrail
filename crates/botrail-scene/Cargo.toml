@@ -28,7 +28,10 @@ schemars = { workspace = true, optional = true }
 rayon = { version = "1", optional = true }
 
 [features]
-parallel = ["botrail-collide/parallel", "dep:rayon"]
+# `cutrail/parallel`: the material-removal kernel's booleans and offsets on
+# all cores — the design comparison within a tolerance dilates and erodes
+# the whole design model, which is most of a machining pass's time.
+parallel = ["botrail-collide/parallel", "dep:rayon", "cutrail/parallel"]
 # Enables TypeScript binding generation for the wire types.
 # Run scripts/gen_protocol.sh to (re)generate studio/src/generated.
 ts = ["dep:ts-rs"]

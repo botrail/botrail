@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use botrail_model::RobotModel;
 use botrail_session::SessionHost;
-use pyo3::exceptions::{PyIOError, PyValueError};
+use pyo3::exceptions::{PyIOError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
@@ -677,9 +677,10 @@ impl Robot {
     }
 }
 
-/// What a machining pass takes besides the cell: how fine to cut and how
-/// often to look.
-#[derive(Clone, Copy)]
+/// What a machining pass takes besides the cell: how fine to cut, how
+/// often to look, the shape to start from and the stretch of the bake to
+/// take.
+#[derive(Clone)]
 struct MachiningArgs {
     tolerance: f64,
     chord_tolerance: f64,
@@ -688,6 +689,27 @@ struct MachiningArgs {
     dt: f64,
     stage_period: f64,
     max_stages: usize,
+    start: Option<botrail_mesh::MeshData>,
+    window: Option<(f64, f64)>,
+}
+
+/// The shape a carve is to start from, as Python names it: what an earlier
+/// pass left (a `StockCarve`), or a mesh file in the stock's own frame.
+fn start_shape(start: Option<&Bound<'_, PyAny>>) -> PyResult<Option<botrail_mesh::MeshData>> {
+    let Some(start) = start.filter(|value| !value.is_none()) else {
+        return Ok(None);
+    };
+    if let Ok(carve) = start.downcast::<StockCarve>() {
+        return Ok(Some(carve.get().inner.mesh.clone()));
+    }
+    let path: PathBuf = start.extract().map_err(|_| {
+        PyTypeError::new_err(
+            "shape is what an earlier carve left (a StockCarve) or a mesh file in the stock's frame",
+        )
+    })?;
+    botrail_mesh::load_path(&path)
+        .map(Some)
+        .map_err(|e| PyValueError::new_err(format!("shape {}: {e}", path.display())))
 }
 
 /// Runs the machining pass of `nc_cut` with names resolved: the machine
@@ -721,6 +743,8 @@ fn run_machining(
         dt: args.dt,
         stage_period: args.stage_period,
         max_stages: args.max_stages,
+        start: args.start,
+        window: args.window,
         ..botrail_scene::nc_cut::MachiningOptions::default()
     };
     let result = botrail_scene::nc_cut::machine_stock(
@@ -4190,7 +4214,13 @@ impl Scene {
     /// that returns carriers to the magazine. Member `i` waits at
     /// `park + pitch * i`, and a member that does not start on its slot
     /// starts out on the line (an already-loaded belt).
-    #[pyo3(signature = (name, pool, park, position, pitch = None, interval = 0.0, running = false))]
+    ///
+    /// `quaternion` (x, y, z, w) is how a member stands when it is put on
+    /// the line — a casting born in a die that opens sideways, a carton
+    /// fed on its end — and `park_quaternion` how it waits in the
+    /// magazine; both are upright by default.
+    #[pyo3(signature = (name, pool, park, position, pitch = None, interval = 0.0, running = false,
+                        quaternion = None, park_quaternion = None))]
     #[allow(clippy::too_many_arguments)]
     fn add_source(
         &self,
@@ -4201,6 +4231,8 @@ impl Scene {
         pitch: Option<[f64; 3]>,
         interval: f64,
         running: bool,
+        quaternion: Option<[f64; 4]>,
+        park_quaternion: Option<[f64; 4]>,
     ) -> PyResult<()> {
         for object in &pool {
             if self.hub.obstacle_pose(object).is_none() {
@@ -4214,9 +4246,9 @@ impl Scene {
             name: name.to_string(),
             kind: botrail_scene::seq::DeviceKind::Source {
                 pool,
-                park: pose_from(park, None),
+                park: pose_from(park, park_quaternion),
                 pitch: nalgebra::Vector3::new(pitch[0], pitch[1], pitch[2]),
-                pose: pose_from(position, None),
+                pose: pose_from(position, quaternion),
                 interval,
                 running,
             },
@@ -6243,10 +6275,14 @@ impl Scene {
     }
 
     /// Marks contact between `link` (of `robot`) and `obstacle` as
-    /// process-intended — a milling cutter in its stock. The pair stops
-    /// counting as a collision (checking, planning, `min_clearance`);
-    /// toolpath *rapids* deliberately ignore the exemption — while not
-    /// cutting, any contact is a crash.
+    /// process-intended — a milling cutter in its stock, a chuck's jaws
+    /// on the part they close on. The pair stops counting as a collision
+    /// (checking, planning, `min_clearance`) wherever the obstacle is:
+    /// standing in the cell, or carried — by this robot or by another
+    /// machine, which is the moment of a hand-over (a casting still on
+    /// the ejector as the jaws close on it). Toolpath *rapids*
+    /// deliberately ignore the exemption — while not cutting, any
+    /// contact is a crash.
     #[pyo3(signature = (link, obstacle, robot = None))]
     fn allow_link_obstacle_contact(
         &self,
@@ -6296,6 +6332,11 @@ impl Scene {
     /// collision. Applies to checking, planning and `min_clearance`;
     /// toolpath rapids ignore every allowance. Re-declaring a pair replaces
     /// its window.
+    ///
+    /// Declared without a window, the pair stays excused where `obstacle`
+    /// is carried as well — the fixture bolted to a machine's table that
+    /// an arm sets its part down in, on its rests and pins — whichever of
+    /// the two machines moves.
     #[pyo3(signature = (object, obstacle, window = None))]
     fn allow_object_obstacle_contact(
         &self,
@@ -7187,7 +7228,18 @@ impl Scene {
     /// far a sampled TCP may stray from the segment it is folded into;
     /// `tile_size` (m) defaults to 2.5 cutter diameters. `voxel_size` is
     /// deprecated and ignored.
-    #[pyo3(signature = (timeline, stock, stages = None, chord_tolerance = 1e-5, max_deviation = 1e-5, tile_size = None, cutter_radius = 0.004, cutter_length = 0.03, dt = 0.01, robot = None, tcp_link = None, voxel_size = None))]
+    ///
+    /// A stock the bake moves — set down by a feeder, held in a hand
+    /// against a cutter that stands still (`robot` is whichever holds the
+    /// cutter) — is cut where it is at each instant, and its tiles ride
+    /// its own track: the stock itself goes on being what is collided and
+    /// gripped, unseen, with its uncut picture standing in for it until
+    /// the first cut. `window = (t0, t1)` carves that stretch of the bake
+    /// alone, in `stages` slices of it. `shape` is what the carve starts
+    /// from where an earlier pass has already cut the stock (a
+    /// `StockCarve`, or a mesh file in the stock's own frame): it is then
+    /// what stands in for the stock until the first cut.
+    #[pyo3(signature = (timeline, stock, stages = None, chord_tolerance = 1e-5, max_deviation = 1e-5, tile_size = None, cutter_radius = 0.004, cutter_length = 0.03, dt = 0.01, robot = None, tcp_link = None, voxel_size = None, window = None, shape = None))]
     #[allow(clippy::too_many_arguments)]
     fn animate_carve(
         &self,
@@ -7204,10 +7256,12 @@ impl Scene {
         robot: Option<&str>,
         tcp_link: Option<&str>,
         voxel_size: Option<f64>,
+        window: Option<(f64, f64)>,
+        shape: Option<Bound<'_, PyAny>>,
     ) -> PyResult<SequenceTimeline> {
         warn_voxel_size_deprecated(py, voxel_size)?;
-        let stages =
-            stages.unwrap_or_else(|| (timeline.inner.duration.ceil() as usize).clamp(1, 240));
+        let span = window.map_or(timeline.inner.duration, |(a, b)| (b - a).max(0.0));
+        let stages = stages.unwrap_or_else(|| (span.ceil() as usize).clamp(1, 240));
         let (index, _) = timeline.track_for(robot)?;
         let model = &timeline.scene.robots()[index].model;
         let tcp = match tcp_link {
@@ -7221,6 +7275,8 @@ impl Scene {
             cutter_radius,
             cutter_length,
             dt,
+            window,
+            start: start_shape(shape.as_ref())?,
             ..botrail_scene::carve::CarveOptions::default()
         };
         let (carve, stage_list) = botrail_scene::carve::carve_stock_staged(
@@ -7284,6 +7340,42 @@ impl Scene {
             }
         }
 
+        // A stock the bake moves keeps its track and goes unseen: its
+        // uncut picture rides that track until the first cut, the tiles
+        // from there. So does one that starts from another shape than its
+        // own: that shape is the picture until the first cut.
+        let riding =
+            options.start.is_some() || timeline.inner.objects.iter().any(|o| o.name == stock);
+        if riding {
+            let geometry = match &options.start {
+                Some(shape) => {
+                    // As it came — or, a shape without colours, as stock.
+                    let mut shown = shape.clone();
+                    if shown.face_colors.len() != shown.indices.len() {
+                        shown.face_colors = vec![options.stock_color; shown.indices.len()];
+                    }
+                    botrail_model::Geometry::Mesh {
+                        path: write_cached_obj(&dir, &shown)?,
+                        scale: nalgebra::Vector3::new(1.0, 1.0, 1.0),
+                    }
+                }
+                None => timeline
+                    .scene
+                    .obstacles()
+                    .iter()
+                    .find(|o| o.name == stock)
+                    .ok_or_else(|| PyValueError::new_err(format!("unknown obstacle `{stock}`")))?
+                    .geometry
+                    .clone(),
+            };
+            entries.push((
+                format!("{stock}_cut/raw"),
+                geometry,
+                botrail_scene::ObstacleCollider::cuboid(nalgebra::Vector3::new(0.01, 0.01, 0.01)),
+            ));
+            windows.push((entries.len() - 1, 0.0, handover));
+        }
+
         // Register on the live scene (one broadcast) and on the
         // timeline's snapshot — the augmented timeline's own scene must
         // hold the stages for its USD export to include them.
@@ -7302,6 +7394,7 @@ impl Scene {
         let names = self.hub.add_carve_stages(entries, carve.pose, material);
         let windows: Vec<botrail_scene::stages::StageWindow> = windows
             .into_iter()
+            .filter(|(_, from, to)| to > from)
             .map(|(i, from, to)| botrail_scene::stages::StageWindow {
                 name: names[i].clone(),
                 from,
@@ -7309,13 +7402,26 @@ impl Scene {
             })
             .collect();
 
-        let augmented = botrail_scene::stages::staged_timeline_windows(
-            &timeline.inner,
-            stock,
-            carve.pose,
-            handover,
-            &windows,
-        );
+        let augmented = if riding {
+            let _ = snapshot.set_obstacle_visible(stock, false);
+            self.hub
+                .set_obstacle_visible(stock, false)
+                .map_err(scene_err)?;
+            botrail_scene::stages::staged_timeline_riding(
+                &timeline.inner,
+                stock,
+                carve.pose,
+                &windows,
+            )
+        } else {
+            botrail_scene::stages::staged_timeline_windows(
+                &timeline.inner,
+                stock,
+                carve.pose,
+                handover,
+                &windows,
+            )
+        };
         self.hub.emit_timeline(&snapshot, &augmented);
         Ok(SequenceTimeline {
             inner: augmented,
@@ -7516,7 +7622,13 @@ impl Scene {
     /// (`{stock}_cut/…`, `{machine}/tool/T<n>/…`). Returns the timeline
     /// with the display injected, and the same report `machine_stock`
     /// gives.
-    #[pyo3(signature = (timeline, stock, machine, spindle_link, fixtures = Vec::new(), design = None, tolerance = 5e-5, chord_tolerance = 1e-5, max_deviation = 1e-5, tile_size = None, dt = 0.01, stage_period = 2.0, max_stages = 40, show_tools = true))]
+    ///
+    /// `shape` and `window` as in `machine_stock`. A stock an earlier pass
+    /// already shows on this timeline — its first operation, cut on
+    /// another machine — goes on being shown that way until this pass
+    /// first cuts it, and from there as this pass's stages: one part, cut
+    /// by one machine after the other.
+    #[pyo3(signature = (timeline, stock, machine, spindle_link, fixtures = Vec::new(), design = None, tolerance = 5e-5, chord_tolerance = 1e-5, max_deviation = 1e-5, tile_size = None, dt = 0.01, stage_period = 2.0, max_stages = 40, show_tools = true, shape = None, window = None))]
     #[allow(clippy::too_many_arguments)]
     fn animate_machining<'py>(
         &self,
@@ -7535,6 +7647,8 @@ impl Scene {
         stage_period: f64,
         max_stages: usize,
         show_tools: bool,
+        shape: Option<Bound<'py, PyAny>>,
+        window: Option<(f64, f64)>,
     ) -> PyResult<(SequenceTimeline, Bound<'py, PyDict>)> {
         use botrail_scene::rollout::{ObjectTrack, TrackSpan};
         use botrail_scene::stages::StageWindow;
@@ -7546,6 +7660,8 @@ impl Scene {
             dt,
             stage_period,
             max_stages,
+            start: start_shape(shape.as_ref())?,
+            window,
         };
         let (robot, spindle, result) = run_machining(
             &timeline.scene,
@@ -7564,13 +7680,35 @@ impl Scene {
 
         // The stock as it is cut: the uncut picture until the first
         // stage, then each stage until the next, the last one to the end.
+        // Where an earlier pass already shows this stock — its first
+        // operation, on another machine — that picture goes on until this
+        // pass's first cut and gives way there: no uncut picture, and the
+        // stages are numbered on from the ones it has.
         if !result.stages.is_empty() {
             let dir = cache_base().join("carve");
             let material = botrail_scene::Material::new(0.75, 0.35);
-            let mut frames: Vec<(String, &botrail_mesh::MeshData, f64)> =
-                vec![(format!("{stock}_cut/raw"), &result.raw, 0.0)];
+            let prefix = format!("{stock}_cut/");
+            let earlier: Vec<String> = timeline
+                .scene
+                .obstacles()
+                .iter()
+                .filter(|o| o.name.starts_with(&prefix))
+                .map(|o| o.name.clone())
+                .collect();
+            let numbered = earlier
+                .iter()
+                .filter(|name| name[prefix.len()..].starts_with('s'))
+                .count();
+            let mut frames: Vec<(String, &botrail_mesh::MeshData, f64)> = Vec::new();
+            if earlier.is_empty() {
+                frames.push((format!("{stock}_cut/raw"), &result.raw, 0.0));
+            }
             for (k, stage) in result.stages.iter().enumerate() {
-                frames.push((format!("{stock}_cut/s{k:03}"), &stage.mesh, stage.time));
+                frames.push((
+                    format!("{stock}_cut/s{:03}", numbered + k),
+                    &stage.mesh,
+                    stage.time,
+                ));
             }
             let mut entries = Vec::new();
             let mut spans: Vec<(usize, f64, f64)> = Vec::new();
@@ -7615,6 +7753,14 @@ impl Scene {
                     to,
                 })
                 .collect();
+            if !earlier.is_empty() {
+                augmented = botrail_scene::stages::stowed_from(
+                    &augmented,
+                    &earlier,
+                    pose,
+                    result.stages[0].time,
+                );
+            }
             augmented =
                 botrail_scene::stages::staged_timeline_riding(&augmented, stock, pose, &windows);
         }
@@ -7838,6 +7984,210 @@ impl Scene {
             },
             report,
         ))
+    }
+
+    /// Shows `target` as another shape from each given time on: the part
+    /// as each operation leaves it, on a timeline whose cutting is not
+    /// played stage by stage — the many parts of a cell beside the one
+    /// that is. `stages` is a list of `(time, shape)`, times rising: from
+    /// each time `target` is drawn as that shape — what a carve left (a
+    /// `StockCarve`: `Machining.part`, `carve_stock`) or a mesh file in
+    /// the target's own frame — until the next one, the last to the end,
+    /// riding the target's own track through the cell.
+    ///
+    /// A stage may say a colour too, `(time, shape, (r, g, b))` — linear
+    /// RGB, painted over the shape's own — and `shape` may be `None`:
+    /// the target's own shape. That is a part drawn by what it is at,
+    /// not what it is: a casting in the colour of its temperature
+    /// (`bt.casting.show_temperature`), and `(time, None, None)` back as
+    /// it is. `legend=(title, [((r, g, b), label), …])` is the key the
+    /// colours are read against, drawn beside the viewport.
+    ///
+    /// The target itself goes on being what is collided, clamped and
+    /// gripped, unseen; until the first time it is drawn as it is. The
+    /// shapes are display, out of collision (`{target}_cut/…`), and take
+    /// over from whatever an earlier pass already shows of the target.
+    /// Returns the timeline with the display injected.
+    #[pyo3(signature = (timeline, target, stages, legend = None))]
+    fn show_shapes(
+        &self,
+        timeline: PyRef<'_, SequenceTimeline>,
+        target: &str,
+        stages: Vec<Bound<'_, PyAny>>,
+        legend: Option<(String, Vec<LegendStopArg>)>,
+    ) -> PyResult<SequenceTimeline> {
+        use botrail_scene::stages::StageWindow;
+        if stages.is_empty() {
+            return Err(PyValueError::new_err(
+                "show_shapes: give at least one (time, shape)",
+            ));
+        }
+        // (time, shape) or (time, shape, colour); a shape of None is the target's own.
+        type Stage<'py> = (f64, Bound<'py, PyAny>, Option<[f32; 3]>);
+        let mut parsed: Vec<Stage<'_>> = Vec::with_capacity(stages.len());
+        for stage in &stages {
+            let wrong = || {
+                PyTypeError::new_err(
+                    "show_shapes: a stage is (time, shape) or (time, shape, (r, g, b))",
+                )
+            };
+            let tuple = stage
+                .downcast::<pyo3::types::PyTuple>()
+                .map_err(|_| wrong())?;
+            if tuple.len() != 2 && tuple.len() != 3 {
+                return Err(wrong());
+            }
+            let time: f64 = tuple.get_item(0)?.extract().map_err(|_| wrong())?;
+            let color = if tuple.len() == 3 && !tuple.get_item(2)?.is_none() {
+                let (r, g, b): (f32, f32, f32) =
+                    tuple.get_item(2)?.extract().map_err(|_| wrong())?;
+                Some([r, g, b])
+            } else {
+                None
+            };
+            parsed.push((time, tuple.get_item(1)?, color));
+        }
+        let rising = parsed.windows(2).all(|pair| pair[1].0 > pair[0].0);
+        if !rising || !parsed.iter().all(|(t, _, _)| t.is_finite() && *t >= 0.0) {
+            return Err(PyValueError::new_err(
+                "show_shapes: the times must be non-negative and rising",
+            ));
+        }
+        let legend = legend.map(|(title, stops)| botrail_scene::Legend {
+            title,
+            stops: stops
+                .into_iter()
+                .map(|((r, g, b), label)| botrail_scene::LegendStop {
+                    color: [r, g, b],
+                    label,
+                })
+                .collect(),
+        });
+        let obstacle = timeline
+            .scene
+            .obstacles()
+            .iter()
+            .find(|o| o.name == target)
+            .ok_or_else(|| PyValueError::new_err(format!("unknown obstacle `{target}`")))?;
+        let pose = obstacle.pose;
+        let end = timeline.inner.duration;
+        let dir = cache_base().join("carve");
+        let material = botrail_scene::Material::new(0.75, 0.35);
+        // A colour that means something is read off a matt surface: a
+        // metal's reflections would tint it.
+        let painted = botrail_scene::Material::new(0.0, 0.85);
+        let small =
+            || botrail_scene::ObstacleCollider::cuboid(nalgebra::Vector3::new(0.01, 0.01, 0.01));
+        let prefix = format!("{target}_cut/");
+        let earlier: Vec<String> = timeline
+            .scene
+            .obstacles()
+            .iter()
+            .filter(|o| o.name.starts_with(&prefix))
+            .map(|o| o.name.clone())
+            .collect();
+        let numbered = earlier
+            .iter()
+            .filter(|name| name[prefix.len()..].starts_with('m'))
+            .count();
+        let first = parsed[0].0.min(end);
+        let mut entries: Vec<botrail_session::ShapeStage> = Vec::new();
+        let mut spans: Vec<(usize, f64, f64)> = Vec::new();
+        // Until the first shape the target is drawn as it is — where
+        // nothing shows it yet.
+        if earlier.is_empty() && first > 0.0 {
+            entries.push(botrail_session::ShapeStage {
+                name: format!("{prefix}raw"),
+                geometry: obstacle.geometry.clone(),
+                collider: small(),
+                material,
+                color: None,
+            });
+            spans.push((0, 0.0, first));
+        }
+        for (k, (from, shape, color)) in parsed.iter().enumerate() {
+            let to = parsed.get(k + 1).map_or(end, |next| next.0).min(end);
+            if to <= *from {
+                continue;
+            }
+            let (geometry, collider) = if shape.is_none() {
+                (obstacle.geometry.clone(), small())
+            } else {
+                let (path, mesh) = match shape.downcast::<StockCarve>() {
+                    Ok(carve) => {
+                        let mesh = carve.get().inner.mesh.clone();
+                        (write_cached_obj(&dir, &mesh)?, mesh)
+                    }
+                    Err(_) => {
+                        let path: PathBuf = shape.extract().map_err(|_| {
+                            PyTypeError::new_err(
+                                "show_shapes: a shape is what a carve left (a StockCarve) or a mesh file \
+                                 — or None, the target's own",
+                            )
+                        })?;
+                        let mesh = botrail_mesh::load_path(&path).map_err(|e| {
+                            PyValueError::new_err(format!("shape {}: {e}", path.display()))
+                        })?;
+                        (path, mesh)
+                    }
+                };
+                (
+                    botrail_model::Geometry::Mesh {
+                        path,
+                        scale: nalgebra::Vector3::new(1.0, 1.0, 1.0),
+                    },
+                    botrail_scene::ObstacleCollider::cuboid(mesh_half_extents(&mesh)),
+                )
+            };
+            entries.push(botrail_session::ShapeStage {
+                name: format!("{prefix}m{:03}", numbered + k),
+                geometry,
+                collider,
+                material: if color.is_some() { painted } else { material },
+                color: *color,
+            });
+            spans.push((entries.len() - 1, *from, to));
+        }
+        let mut snapshot = timeline.scene.clone();
+        for stage in &entries {
+            let _ = snapshot.remove_obstacle(&stage.name);
+            let made = snapshot.add_obstacle_with_collider(
+                &stage.name,
+                stage.geometry.clone(),
+                pose,
+                stage.collider.clone(),
+            );
+            let _ = snapshot.set_obstacle_enabled(&made, false);
+            let _ = snapshot.set_obstacle_material(&made, Some(stage.material));
+            if stage.color.is_some() {
+                let _ = snapshot.set_obstacle_color(&made, stage.color);
+            }
+            let _ = snapshot.set_obstacle_legend(&made, legend.clone());
+        }
+        let _ = snapshot.set_obstacle_visible(target, false);
+        let names = self.hub.add_shape_stages(entries, pose, legend);
+        self.hub
+            .set_obstacle_visible(target, false)
+            .map_err(scene_err)?;
+        let windows: Vec<StageWindow> = spans
+            .into_iter()
+            .map(|(i, from, to)| StageWindow {
+                name: names[i].clone(),
+                from,
+                to,
+            })
+            .collect();
+        let mut augmented = timeline.inner.clone();
+        if !earlier.is_empty() {
+            augmented = botrail_scene::stages::stowed_from(&augmented, &earlier, pose, first);
+        }
+        augmented =
+            botrail_scene::stages::staged_timeline_riding(&augmented, target, pose, &windows);
+        self.hub.emit_timeline(&snapshot, &augmented);
+        Ok(SequenceTimeline {
+            inner: augmented,
+            scene: snapshot,
+        })
     }
 
     /// Wraps a planned trajectory as a single-robot `SequenceTimeline` so
@@ -10840,6 +11190,14 @@ impl SequenceTimeline {
         self.inner.ropes.iter().map(|r| r.name.clone()).collect()
     }
 
+    /// The timeline as the studio is sent it — the playback message, as
+    /// JSON. For measuring what a display costs on the wire, and for
+    /// tests; the form is the studio's, not an API.
+    fn _wire_json(&self) -> PyResult<String> {
+        let msg = botrail_session::timeline_msg_for_studio(&self.scene, &self.inner);
+        serde_json::to_string(&msg).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
     fn _rope_track_json(&self, name: &str) -> PyResult<String> {
         let track = self
             .inner
@@ -10890,7 +11248,15 @@ impl SequenceTimeline {
     /// kept); and `design` — `tolerance`, `excess_volume` (left outside
     /// the design), `gouge_volume` (missing inside it) and the box of
     /// each — or `None`.
-    #[pyo3(signature = (stock, machine, spindle_link, fixtures = Vec::new(), design = None, tolerance = 5e-5, chord_tolerance = 1e-5, max_deviation = 1e-5, tile_size = None, dt = 0.01, stage_period = 2.0, max_stages = 40))]
+    ///
+    /// `shape` is what the cut starts from where an earlier pass has
+    /// already cut the stock: what that pass left (its `carve`, a
+    /// `StockCarve` — the colours of its cut faces carry over) or a mesh
+    /// file in the stock's own frame. The obstacle goes on being what is
+    /// collided and gripped. `window = (t0, t1)` takes only the program
+    /// runs that begin in that stretch of the bake: the time this stock is
+    /// on this machine, out of a cycle that brings it part after part.
+    #[pyo3(signature = (stock, machine, spindle_link, fixtures = Vec::new(), design = None, tolerance = 5e-5, chord_tolerance = 1e-5, max_deviation = 1e-5, tile_size = None, dt = 0.01, stage_period = 2.0, max_stages = 40, shape = None, window = None))]
     #[allow(clippy::too_many_arguments)]
     fn machine_stock<'py>(
         &self,
@@ -10907,6 +11273,8 @@ impl SequenceTimeline {
         dt: f64,
         stage_period: f64,
         max_stages: usize,
+        shape: Option<Bound<'py, PyAny>>,
+        window: Option<(f64, f64)>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let args = MachiningArgs {
             tolerance,
@@ -10916,6 +11284,8 @@ impl SequenceTimeline {
             dt,
             stage_period,
             max_stages,
+            start: start_shape(shape.as_ref())?,
+            window,
         };
         let (_, _, result) = run_machining(
             &self.scene,
@@ -10941,7 +11311,17 @@ impl SequenceTimeline {
     /// may stray from the segment it is folded into, and `tile_size` (m)
     /// the tiles the stock is kept in (default 2.5 cutter diameters).
     /// `voxel_size` is deprecated and ignored.
-    #[pyo3(signature = (stock, robot = None, tcp_link = None, chord_tolerance = 1e-5, max_deviation = 1e-5, tile_size = None, cutter_radius = 0.004, cutter_length = 0.03, dt = 0.01, voxel_size = None))]
+    ///
+    /// The stock is cut where the bake has it at each instant: a part a
+    /// feeder set down, or one an arm holds against a cutter that stands
+    /// still — `robot` is whichever holds the cutter (a spindle on a
+    /// pedestal is a robot without joints). `window = (t0, t1)` carves
+    /// that stretch of the bake alone: the time one part is at the
+    /// cutter, out of a run that brings many. `shape` is what the carve
+    /// starts from where an earlier pass has already cut the stock: what
+    /// that pass left (a `StockCarve`) or a mesh file in the stock's own
+    /// frame.
+    #[pyo3(signature = (stock, robot = None, tcp_link = None, chord_tolerance = 1e-5, max_deviation = 1e-5, tile_size = None, cutter_radius = 0.004, cutter_length = 0.03, dt = 0.01, voxel_size = None, window = None, shape = None))]
     #[allow(clippy::too_many_arguments)]
     fn carve_stock(
         &self,
@@ -10956,6 +11336,8 @@ impl SequenceTimeline {
         cutter_length: f64,
         dt: f64,
         voxel_size: Option<f64>,
+        window: Option<(f64, f64)>,
+        shape: Option<Bound<'_, PyAny>>,
     ) -> PyResult<StockCarve> {
         warn_voxel_size_deprecated(py, voxel_size)?;
         let (index, _) = self.track_for(robot)?;
@@ -10971,6 +11353,8 @@ impl SequenceTimeline {
             cutter_radius,
             cutter_length,
             dt,
+            window,
+            start: start_shape(shape.as_ref())?,
             ..botrail_scene::carve::CarveOptions::default()
         };
         let inner = botrail_scene::carve::carve_stock(

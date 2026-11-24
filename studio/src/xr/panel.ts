@@ -15,6 +15,25 @@ export const PANEL_SIZE = { width: 0.2, height: 0.08 } as const;
 /** Canvas pixels behind the quad. */
 export const PANEL_PX = { width: 640, height: 256 } as const;
 
+/** Where the quad floats on the left grip: over the back of the hand,
+ * tilted up toward the eyes. */
+export const PANEL_MOUNT = {
+  position: [0, 0.07, -0.05] as [number, number, number],
+  rotation: [-Math.PI / 3, 0, 0] as [number, number, number],
+} as const;
+
+/** The colour keys' card above the quad, in its plane: canvas pixels a
+ * line (the canvas is as wide as the panel's), and the gap between them
+ * in metres. */
+export const KEY_CARD = { title: 54, row: 46, pad: 16, gap: 0.008 } as const;
+
+/** The card's height for `titles` title lines and `stops` swatch lines:
+ * canvas pixels, and metres at the panel's scale. */
+export function keyCardSize(titles: number, stops: number): { px: number; height: number } {
+  const px = KEY_CARD.pad * 2 + titles * KEY_CARD.title + stops * KEY_CARD.row;
+  return { px, height: (px * PANEL_SIZE.width) / PANEL_PX.width };
+}
+
 export type PanelState = {
   hasPlayback: boolean;
   playing: boolean;

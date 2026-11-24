@@ -326,7 +326,9 @@ impl Scene {
                                 for group in groups {
                                     let busy =
                                         crate::handshake::group_busy(tl, &r.name, &group.name)
-                                            .map(|spans| spans.iter().map(|(s, e)| e - s).sum())
+                                            .map(|spans| {
+                                                spans.iter().map(|(s, e)| e - s).sum::<f64>() + 0.0
+                                            })
                                             .unwrap_or(0.0);
                                     rows.push(RobotUse {
                                         robot: r.name.clone(),

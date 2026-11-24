@@ -25,6 +25,7 @@ use cutrail::{
     Pose as ToolPose, SegmentBuilder, StockShape, Tool, TriMesh,
 };
 use nalgebra::{Isometry3, Vector3};
+use parry3d_f64::query::PointQueryWithLocation;
 use thiserror::Error;
 
 use crate::rollout::SequenceTimeline;
@@ -49,6 +50,8 @@ pub enum CarveError {
     BadCutter,
     #[error("chord tolerance, deviation, tile size and dt must be positive")]
     BadOptions,
+    #[error("the window ({0} s to {1} s) is not a stretch of time: it ends after it begins")]
+    BadWindow(f64, f64),
     #[error("cutting `{0}` failed: {1}")]
     Cut(String, String),
 }
@@ -71,6 +74,14 @@ pub struct CarveOptions {
     pub cutter_length: f64,
     /// Timeline sampling period (s).
     pub dt: f64,
+    /// Carve only between these two times (s) of the timeline — the stretch
+    /// a part is held against the cutter — instead of the whole of it.
+    pub window: Option<(f64, f64)>,
+    /// The shape the carve starts from, in the stock's frame (m), where an
+    /// earlier pass has already cut it: what that pass left
+    /// ([`StockCarve::mesh`]). `None` starts from the obstacle's own
+    /// geometry. The obstacle goes on being what is collided either way.
+    pub start: Option<MeshData>,
     /// Face color of the surviving original skin (linear RGB).
     pub stock_color: [f32; 3],
     /// Face color of surfaces the cutter created (linear RGB) — the
@@ -88,6 +99,8 @@ impl Default for CarveOptions {
             cutter_radius: 0.004,
             cutter_length: 0.03,
             dt: 0.01,
+            window: None,
+            start: None,
             stock_color: [0.58, 0.60, 0.63],
             cut_color: [0.92, 0.94, 0.98],
         }
@@ -102,7 +115,8 @@ pub struct StockCarve {
     /// (place it at the stock's pose). Face colors mark the surviving skin
     /// and the surfaces the cutter made.
     pub mesh: MeshData,
-    /// World pose of the stock at carve time.
+    /// World pose of the stock as the carve ends: where the scene has it,
+    /// or — for a stock the timeline moves — where the timeline does.
     pub pose: Isometry3<f64>,
     /// Chord tolerance (m) the carve was run at.
     pub chord_tolerance: f64,
@@ -168,19 +182,94 @@ pub(crate) fn stock_shape(name: &str, geometry: &Geometry) -> Result<StockShape,
     }
 }
 
-/// A cutrail mesh (mm) as botrail mesh data (m) with the surface classing
-/// as face colors.
-fn mesh_data(mesh: &TriMesh, kinds: &[FaceKind], options: &CarveOptions) -> MeshData {
-    colored_mesh(mesh, kinds, options.stock_color, options.cut_color)
+/// What a carve starts from: the obstacle's own geometry, or — where an
+/// earlier pass has already cut the stock — `start`, what that pass left,
+/// as a closed mesh in the stock's frame (m). A casting goes from the
+/// deburring arm to its first operation and from that to its second as one
+/// shape, each pass taking the last one's part.
+pub(crate) fn starting_shape(
+    name: &str,
+    geometry: &Geometry,
+    start: Option<&MeshData>,
+) -> Result<StockShape, CarveError> {
+    let Some(mesh) = start else {
+        return stock_shape(name, geometry);
+    };
+    if mesh.indices.len() < 4 {
+        return Err(CarveError::Stock(
+            name.to_string(),
+            "the shape to start from is empty — nothing was left of it".to_string(),
+        ));
+    }
+    Ok(StockShape::Mesh(TriMesh {
+        positions: mesh
+            .vertices
+            .iter()
+            .map(|v| [v[0] * MM, v[1] * MM, v[2] * MM])
+            .collect(),
+        triangles: mesh.indices.clone(),
+    }))
 }
 
-/// A cutrail mesh (mm) as botrail mesh data (m): the surviving skin in
-/// `stock_color`, what the cutter made in `cut_color`.
+/// The colours a start shape came with — the skin and the faces an earlier
+/// pass cut — to be found again on what this pass leaves of them. A cut
+/// keeps the surviving surface as pieces of the faces it had, so a piece
+/// has the colour of the face its middle lies on.
+pub(crate) struct Skin {
+    faces: parry3d_f64::shape::TriMesh,
+    colors: Vec<[f32; 3]>,
+}
+
+impl Skin {
+    /// `None` for a shape that carries no colours: its skin is drawn in
+    /// the stock colour, like an obstacle's own geometry.
+    pub(crate) fn of(mesh: Option<&MeshData>) -> Option<Skin> {
+        let mesh = mesh?;
+        if mesh.indices.is_empty() || mesh.face_colors.len() != mesh.indices.len() {
+            return None;
+        }
+        let vertices = mesh
+            .vertices
+            .iter()
+            .map(|v| parry3d_f64::math::Vector::new(v[0], v[1], v[2]))
+            .collect();
+        let faces = parry3d_f64::shape::TriMesh::new(vertices, mesh.indices.clone()).ok()?;
+        Some(Skin {
+            faces,
+            colors: mesh.face_colors.clone(),
+        })
+    }
+
+    /// The colour of the face `point` (m, the stock's frame) lies on.
+    fn color_at(&self, point: [f64; 3]) -> [f32; 3] {
+        let (_, (face, _)) = self.faces.project_local_point_and_get_location(
+            parry3d_f64::math::Vector::new(point[0], point[1], point[2]),
+            false,
+        );
+        self.colors[face as usize]
+    }
+}
+
+/// A cutrail mesh (mm) as botrail mesh data (m) with the surface classing
+/// as face colors.
+fn mesh_data(
+    mesh: &TriMesh,
+    kinds: &[FaceKind],
+    options: &CarveOptions,
+    skin: Option<&Skin>,
+) -> MeshData {
+    colored_mesh(mesh, kinds, options.stock_color, options.cut_color, skin)
+}
+
+/// A cutrail mesh (mm) as botrail mesh data (m): what the cutter made in
+/// `cut_color`, the surviving skin in `stock_color` — or, where the carve
+/// started from a shape with colours of its own (`skin`), in those.
 pub(crate) fn colored_mesh(
     mesh: &TriMesh,
     kinds: &[FaceKind],
     stock_color: [f32; 3],
     cut_color: [f32; 3],
+    skin: Option<&Skin>,
 ) -> MeshData {
     MeshData {
         vertices: mesh
@@ -191,9 +280,20 @@ pub(crate) fn colored_mesh(
         indices: mesh.triangles.clone(),
         face_colors: kinds
             .iter()
-            .map(|k| match k {
-                FaceKind::Stock => stock_color,
-                FaceKind::Cut => cut_color,
+            .zip(&mesh.triangles)
+            .map(|(kind, triangle)| match (kind, skin) {
+                (FaceKind::Cut, _) => cut_color,
+                (FaceKind::Stock, None) => stock_color,
+                (FaceKind::Stock, Some(skin)) => {
+                    let mut middle = [0.0; 3];
+                    for &vertex in triangle {
+                        let p = mesh.positions[vertex as usize];
+                        for axis in 0..3 {
+                            middle[axis] += p[axis] / (3.0 * MM);
+                        }
+                    }
+                    skin.color_at(middle)
+                }
             })
             .collect(),
     }
@@ -215,6 +315,12 @@ fn cut(
 /// Carves `stock` with the cutter swept along `timeline`'s track of
 /// `robot`. `scene` must be the pre-rollout snapshot the timeline was
 /// baked against (same contract as `timeline_min_clearance`).
+///
+/// The stock stands where the timeline has it: one a feeder sets down or
+/// a hand carries is cut where it is at each instant, so an arm that
+/// holds a part against a cutter standing still carves it just as a
+/// cutter moved over a part at rest does — `robot` is whichever of the
+/// two holds the cutter.
 pub fn carve_stock(
     scene: &Scene,
     timeline: &SequenceTimeline,
@@ -251,6 +357,14 @@ pub fn carve_stock_staged(
     if !(positive(options.cutter_radius) && positive(options.cutter_length)) {
         return Err(CarveError::BadCutter);
     }
+    let (start, end) = match options.window {
+        Some((a, b)) if a.is_finite() && b.is_finite() && b > a => (
+            a.clamp(0.0, timeline.duration),
+            b.clamp(0.0, timeline.duration),
+        ),
+        Some((a, b)) => return Err(CarveError::BadWindow(a, b)),
+        None => (0.0, timeline.duration),
+    };
     let (obstacle, _) = scene
         .obstacle_with_collider(stock)
         .ok_or_else(|| CarveError::UnknownStock(stock.to_string()))?;
@@ -260,7 +374,8 @@ pub fn carve_stock_staged(
         .ok_or(CarveError::UnknownRobot(robot))?
         .trajectory;
 
-    let shape = stock_shape(stock, &obstacle.geometry)?;
+    let shape = starting_shape(stock, &obstacle.geometry, options.start.as_ref())?;
+    let skin = Skin::of(options.start.as_ref());
     let tool = Tool::flat_end_mill(2.0 * options.cutter_radius * MM, options.cutter_length * MM);
     let tile = options.tile_size.unwrap_or(5.0 * options.cutter_radius) * MM;
     let engine_options = EngineOptions {
@@ -273,11 +388,47 @@ pub fn carve_stock_staged(
         .map_err(|e| CarveError::Stock(stock.to_string(), e.to_string()))?;
     let initial_volume = engine.total_volume() / MM3;
 
-    // The TCP in the stock's frame, in cutrail's units.
-    let to_local = obstacle.pose.inverse();
-    let tool_pose = |q: &[f64]| -> Option<ToolPose> {
-        let poses = scene.fk_for(robot, q).ok()?;
-        let local = to_local * poses[tcp];
+    // Where the stock stands at `t`: where the timeline has it — set down
+    // by a feeder, carried in a hand — and where the scene does when
+    // nothing ever moves it.
+    let riding = timeline.objects.iter().find(|object| object.name == stock);
+    let links_at = |t: f64| -> Option<Vec<Vec<Isometry3<f64>>>> {
+        timeline
+            .robots
+            .iter()
+            .enumerate()
+            .map(|(r, track)| scene.fk_for(r, &track.trajectory.sample(t)))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()
+    };
+    let stock_at = |t: f64| -> Option<Isometry3<f64>> {
+        let Some(object) = riding else {
+            return Some(obstacle.pose);
+        };
+        SequenceTimeline::span_pose(&object.spans, &links_at(t)?, t).or(Some(obstacle.pose))
+    };
+    // The instants the timeline has the stock somewhere else at once — set
+    // down by a feeder, taken back into a magazine: one span ends in one
+    // place and the next begins in another.
+    let jumps: Vec<f64> = riding.map_or_else(Vec::new, |object| {
+        object
+            .spans
+            .windows(2)
+            .filter_map(|pair| {
+                let at = pair[0].range().1;
+                let links = links_at(at)?;
+                let a = SequenceTimeline::span_pose(&pair[..1], &links, at)?;
+                let b = SequenceTimeline::span_pose(&pair[1..], &links, at)?;
+                let apart = (a.translation.vector - b.translation.vector).norm() > 1e-6
+                    || a.rotation.angle_to(&b.rotation) > 1e-6;
+                apart.then_some(at)
+            })
+            .collect()
+    });
+    // The TCP in the stock's frame at `t`, in cutrail's units.
+    let tool_pose = |t: f64| -> Option<ToolPose> {
+        let poses = scene.fk_for(robot, &track.sample(t)).ok()?;
+        let local = stock_at(t)?.inverse() * poses[tcp];
         let tip = local.translation.vector;
         let axis = local.rotation * Vector3::z();
         Some(ToolPose::new(
@@ -291,7 +442,7 @@ pub fn carve_stock_staged(
     // sample, and a 5 mm / 2° cap keeps each boolean small. The cutter is
     // also stamped where it starts, so a parked cutter still bores its hole.
     let mut builder = SegmentBuilder::new(5.0, 2.0).with_max_deviation(options.max_deviation * MM);
-    let mut pending_stamp = tool_pose(&track.sample(0.0));
+    let mut pending_stamp = tool_pose(start);
     if let Some(start) = pending_stamp {
         builder.push(start);
     }
@@ -301,9 +452,9 @@ pub fn carve_stock_staged(
     let mut last_revision = engine.revision();
     let mut known: Vec<PartId> = engine.parts().iter().map(|p| p.id).collect();
     let mut handed_over = false;
-    let mut t = 0.0;
+    let mut t = start;
     for k in 1..=stages {
-        let boundary = timeline.duration * k as f64 / stages as f64;
+        let boundary = start + (end - start) * k as f64 / stages as f64;
         let mut change_t = None;
         while t < boundary - 1e-9 {
             let next_t = (t + options.dt).min(boundary);
@@ -317,7 +468,28 @@ pub fn carve_stock_staged(
                     change_t = Some(next_t);
                 }
             }
-            if let Some(pose) = tool_pose(&track.sample(next_t)) {
+            if jumps.iter().any(|at| t <= at + 1e-9 && at + 1e-9 < next_t) {
+                // The cutter does not sweep from where the stock was to
+                // where it is now: what was cut there is cut, and the
+                // sweep starts over here.
+                if let Some(segment) = builder.flush() {
+                    if cut(&mut engine, &tool, stock, &segment)? {
+                        change_t = Some(next_t);
+                    }
+                }
+                builder.reset();
+                if let Some(pose) = tool_pose(next_t) {
+                    if cut(
+                        &mut engine,
+                        &tool,
+                        stock,
+                        &MotionSegment::linear(pose, pose),
+                    )? {
+                        change_t = Some(next_t);
+                    }
+                    builder.push(pose);
+                }
+            } else if let Some(pose) = tool_pose(next_t) {
                 if let Some(segment) = builder.push(pose) {
                     if cut(&mut engine, &tool, stock, &segment)? {
                         change_t = Some(next_t);
@@ -354,7 +526,7 @@ pub fn carve_stock_staged(
                     snapshots.push(CarveStage {
                         time,
                         cell: id.0,
-                        mesh: mesh_data(&mesh, &kinds, options),
+                        mesh: mesh_data(&mesh, &kinds, options, skin.as_ref()),
                         removed_volume,
                     });
                 }
@@ -382,12 +554,12 @@ pub fn carve_stock_staged(
         let (mesh, kinds) = engine
             .merged_mesh_with_kinds()
             .map_err(|e| CarveError::Cut(stock.to_string(), e.to_string()))?;
-        mesh_data(&mesh, &kinds, options)
+        mesh_data(&mesh, &kinds, options, skin.as_ref())
     };
     Ok((
         StockCarve {
             mesh,
-            pose: obstacle.pose,
+            pose: stock_at(end).unwrap_or(obstacle.pose),
             chord_tolerance: options.chord_tolerance,
             initial_volume,
             removed_volume: initial_volume - remaining_volume,
@@ -549,6 +721,69 @@ mod tests {
         assert!(stages
             .iter()
             .all(|s| (s.removed_volume - carve.removed_volume).abs() < 1e-18));
+    }
+
+    #[test]
+    fn a_stock_the_timeline_moves_is_cut_where_it_stands_then() {
+        use crate::rollout::{ObjectTrack, TrackSpan};
+        // The scene has the plate a metre away; the timeline sets it under
+        // the parked cutter for the second half of the run.
+        let size = Vector3::new(0.06, 0.06, 0.01);
+        let (mut scene, q, tcp) = parked_cutter_scene(0.0, 0.0, size);
+        let under = scene.obstacle_with_collider("plate").unwrap().0.pose;
+        let away = Isometry3::translation(1.0, 0.0, 0.0) * under;
+        scene.set_obstacle_pose("plate", away).unwrap();
+        let mut timeline = hold_timeline(&scene, q, 1.0);
+        let options = CarveOptions::default();
+        // Nothing moves it: it is cut where the scene has it — not at all.
+        let still = carve_stock(&scene, &timeline, "plate", 0, tcp, &options).unwrap();
+        assert_eq!(still.removed_volume, 0.0);
+        timeline.objects.push(ObjectTrack {
+            name: "plate".to_string(),
+            spans: vec![
+                TrackSpan::Hold {
+                    t0: 0.0,
+                    t1: 0.5,
+                    pose: away,
+                },
+                TrackSpan::Hold {
+                    t0: 0.5,
+                    t1: 1.0,
+                    pose: under,
+                },
+            ],
+        });
+        let moved = carve_stock(&scene, &timeline, "plate", 0, tcp, &options).unwrap();
+        let expected = std::f64::consts::PI * 0.004f64.powi(2) * 0.002;
+        assert!(
+            (moved.removed_volume - expected).abs() / expected < 0.01,
+            "removed {:.3e} vs {:.3e}",
+            moved.removed_volume,
+            expected
+        );
+        assert!((moved.pose.translation.vector - under.translation.vector).norm() < 1e-12);
+        // A window that ends before it is set down cuts nothing; one that
+        // takes in the stretch it stands there cuts the same hole.
+        let early = CarveOptions {
+            window: Some((0.0, 0.4)),
+            ..CarveOptions::default()
+        };
+        let before = carve_stock(&scene, &timeline, "plate", 0, tcp, &early).unwrap();
+        assert_eq!(before.removed_volume, 0.0);
+        let late = CarveOptions {
+            window: Some((0.6, 1.0)),
+            ..CarveOptions::default()
+        };
+        let after = carve_stock(&scene, &timeline, "plate", 0, tcp, &late).unwrap();
+        assert!((after.removed_volume - moved.removed_volume).abs() < 1e-15);
+        let backwards = CarveOptions {
+            window: Some((0.6, 0.2)),
+            ..CarveOptions::default()
+        };
+        assert!(matches!(
+            carve_stock(&scene, &timeline, "plate", 0, tcp, &backwards),
+            Err(CarveError::BadWindow(..))
+        ));
     }
 
     #[test]

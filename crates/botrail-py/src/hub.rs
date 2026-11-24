@@ -919,6 +919,15 @@ impl SceneHub {
         botrail_session::add_display_stages(self, stages, pose, material, legend)
     }
 
+    pub fn add_shape_stages(
+        &self,
+        stages: Vec<botrail_session::ShapeStage>,
+        pose: Isometry3<f64>,
+        legend: Option<botrail_scene::Legend>,
+    ) -> Vec<String> {
+        botrail_session::add_shape_stages(self, stages, pose, legend)
+    }
+
     pub fn emit_timeline(
         &self,
         scene: &Scene,
@@ -2182,25 +2191,38 @@ impl SceneHub {
                     objects: rec
                         .object_tracks
                         .iter()
-                        .map(|(name, poses, visible)| wire::ObjectTrackMsg {
-                            name: name.clone(),
-                            poses: {
-                                let mut poses: Vec<wire::PoseMsg> =
-                                    poses.iter().map(wire::PoseMsg::from).collect();
-                                // A blink-only track collapses to its one
-                                // pose, same as the baked-timeline path.
-                                if poses.len() > 1 && poses.iter().all(|p| *p == poses[0]) {
-                                    poses.truncate(1);
-                                }
-                                poses
-                            },
-                            // Carve stages and stowed parts animate by
-                            // visibility; an always-shown track stays lean.
-                            visible: if visible.iter().all(|v| *v) {
-                                Vec::new()
+                        .map(|(name, poses, visible)| {
+                            let poses: Vec<wire::PoseMsg> =
+                                poses.iter().map(wire::PoseMsg::from).collect();
+                            let shown = visible.iter().all(|v| *v);
+                            // A track that never moves and is always shown
+                            // is its one pose; every other one goes with
+                            // the samples that say something — the same
+                            // as the baked-timeline path.
+                            if shown && poses.len() > 1 && poses.iter().all(|p| *p == poses[0]) {
+                                return wire::ObjectTrackMsg {
+                                    name: name.clone(),
+                                    poses: poses[..1].to_vec(),
+                                    visible: Vec::new(),
+                                    at: Vec::new(),
+                                    shown: Vec::new(),
+                                };
+                            }
+                            let track = wire::ObjectTrackMsg {
+                                name: name.clone(),
+                                poses,
+                                visible: if shown { Vec::new() } else { visible.clone() },
+                                at: Vec::new(),
+                                shown: Vec::new(),
+                            };
+                            // … counted on the robots' clock: a recording
+                            // without a robot keeps a pose a sample, for the
+                            // client to count its clock by.
+                            if rec.robots.is_empty() {
+                                track
                             } else {
-                                visible.clone()
-                            },
+                                track.sparse()
+                            }
                         })
                         .collect(),
                     step_spans: Vec::new(),

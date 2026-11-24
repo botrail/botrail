@@ -3,6 +3,7 @@
     .venv/bin/python scripts/xr_screenshots.py                 # the basics demo cell
     .venv/bin/python scripts/xr_screenshots.py --cell weld --gpu
     .venv/bin/python scripts/xr_screenshots.py --cell demo sequence weld palletizing --gpu
+    .venv/bin/python scripts/xr_screenshots.py --cell diecast --play --follow part/0 --gpu
 
 Builds the cell, serves it with ``bt.studio(block=False)`` and opens it in
 Playwright Chromium with Meta's Immersive Web Emulation Runtime (IWER, the
@@ -56,6 +57,14 @@ dishwasher) ``--grab`` works them by hand: a grip on a door takes its
 hinge, not the door — the hand's sweep about the axis opens it, a pull
 past the stop holds at the stop until the hand is back there, it stays as
 it is left, and a move from Python shows in the studio.
+
+Where something shown carries a colour key (``--cell diecast``: the die
+casting cell, its metal drawn in the colour of its temperature) the key
+must be in the headset too — a card over the hand panel with the lines
+the desktop's corner card has. ``--follow NAME`` keeps the desktop view
+on that obstacle or robot first, and checks that the headset is left
+alone: in the session the origin stays where the stance put it while the
+thing goes round the cell, and the desktop view is on it again after.
 """
 
 from __future__ import annotations
@@ -69,7 +78,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path[:0] = [str(ROOT / "examples" / d) for d in ("basics", "welding", "palletizing", "home")]
+sys.path[:0] = [str(ROOT / "examples" / d) for d in ("basics", "welding", "palletizing", "home", "casting")]
 
 import botrail as bt  # noqa: E402
 from playwright.sync_api import sync_playwright  # noqa: E402
@@ -132,6 +141,10 @@ window.__THREE_DEVTOOLS__.addEventListener('observe', (e) => {
       if (scene.isScene) {
         const prev = window.__RENDER_STATS__;
         const frames = (prev ? prev.frames : 0) + 1;
+        // The orbit view's own camera (the studio's main pass: 45° from
+        // 1 cm), where the desktop looks from — not a sensor's, not the
+        // headset's pair.
+        const main = camera.isPerspectiveCamera && !camera.isArrayCamera && camera.fov === 45 && camera.near === 0.01;
         window.__RENDER_STATS__ = {
           calls: r.info.render.calls,
           triangles: r.info.render.triangles,
@@ -139,6 +152,7 @@ window.__THREE_DEVTOOLS__.addEventListener('observe', (e) => {
           frames,
           shadowMapType: r.shadowMap.type,
           scene: prev && frames % 30 ? prev.scene : totals(scene),
+          camera: main ? camera.position.toArray() : (prev ? prev.camera : null),
         };
       }
     };
@@ -147,8 +161,10 @@ window.__THREE_DEVTOOLS__.addEventListener('observe', (e) => {
 """
 
 
-def build(cell: str) -> tuple[bt.Scene, str | None]:
-    """The cell, and the name of a sequence to bake for ``--play`` (if any)."""
+def build(cell: str):
+    """The cell, and what ``--play`` plays (if anything): the name of a
+    sequence to bake, or a function that bakes the cell's run, shows it
+    and returns its timeline."""
     if cell == "demo":
         from demo import build_scene
 
@@ -178,8 +194,68 @@ def build(cell: str) -> tuple[bt.Scene, str | None]:
 
         scene, _house = home_tidy_demo.build()
         return scene, None
+    if cell == "diecast":
+        import diecast_cell_demo
+
+        casting = diecast_cell_demo.build(run=2)
+
+        def play():
+            # The run with its metal in the colour of its temperature: stage
+            # obstacles that carry the key the headset must show.
+            shown = diecast_cell_demo.heat(casting, diecast_cell_demo.bake(casting))
+            casting.scene.show_timeline(shown)
+            return shown
+
+        return casting.scene, play
     raise SystemExit(f"unknown cell {cell!r}")
 
+
+# What the desktop's corner cards say (`LegendHud`): each key's title, then
+# its stops' labels — the lines the headset's card must have.
+DESKTOP_KEY = """() => {
+  const cards = [...document.querySelectorAll('.legend-card')];
+  if (cards.length === 0) return null;
+  return cards.flatMap((card) => [
+    card.querySelector('.legend-title').textContent,
+    ...[...card.querySelectorAll('.legend-label')].map((label) => label.textContent),
+  ]);
+}"""
+
+
+def far_apart(tl, name: str) -> tuple[float, float] | None:
+    """Two instants of the baked run at which it shows `name` at places
+    as far apart as it gets from where it is first shown."""
+    shown = [(t, tl.object_pose(name, t)[0]) for t in (tl.duration * k / 80 for k in range(81))
+             if tl.object_visible(name, t)]
+    if len(shown) < 2:
+        return None
+    t1, p1 = shown[0]
+    t2, p2 = max(shown, key=lambda sample: math.dist(sample[1], p1))
+    return (t1, t2) if math.dist(p1, p2) > 0.2 else None
+
+
+def seek(page, t: float) -> None:
+    page.evaluate(f"() => window.__STUDIO__.getState().seek({t})")
+    time.sleep(0.8)
+
+
+def desktop_follows(page, tl, name: str) -> dict:
+    """Whether the desktop view goes with `name`: sought (paused) to two
+    instants where the baked run has it at different places, the orbit
+    camera must have moved by exactly what it moved."""
+    pair = far_apart(tl, name)
+    if pair is None:
+        return {"error": f"the baked run never moves {name}"}
+    page.evaluate("() => window.__STUDIO__.getState().setPlaying(false)")
+    cameras = []
+    for t in pair:
+        seek(page, t)
+        cameras.append(page.evaluate("() => window.__RENDER_STATS__.camera"))
+    page.evaluate("() => window.__STUDIO__.getState().setPlaying(true)")
+    moved = [b - a for a, b in zip(tl.object_pose(name, pair[0])[0], tl.object_pose(name, pair[1])[0])]
+    camera = [b - a for a, b in zip(*cameras)]
+    return {"from_s": pair[0], "to_s": pair[1], "moved": moved, "camera": camera, "off_m": math.dist(moved, camera),
+            "chip": page.evaluate("() => document.querySelector('.follow-chip')?.textContent ?? null")}
 
 # Where the emulator's controllers rest (reference space, Y-up, metres).
 HAND_REST = {"left": [-0.25, 1.25, -0.35], "right": [0.25, 1.25, -0.35]}
@@ -951,7 +1027,7 @@ def add(a: list[float], b: list[float]) -> list[float]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--cell", nargs="+", default=["demo"],
-                        choices=["demo", "sequence", "weld", "palletizing", "home"])
+                        choices=["demo", "sequence", "weld", "palletizing", "home", "diecast"])
     parser.add_argument("--out-dir", default=str(ROOT / "tmp" / "xr"))
     parser.add_argument("--frames", type=int, default=4, help="XR frames to render before reporting")
     parser.add_argument("--settle", type=float, default=5.0,
@@ -968,6 +1044,9 @@ def main() -> int:
                         help="V2: the TCP handle on the desktop (grab / move / release through __XR__) and in the "
                              "session (right grip squeeze, IK follows, unreachable, release), then left Y and the "
                              "panel's + point each add a waypoint; in the basics cell also things taken in hand")
+    parser.add_argument("--follow", metavar="NAME",
+                        help="keep the desktop view on this obstacle or robot, and check that the headset is not "
+                             "moved by it (with --play: while it goes round the cell)")
     parser.add_argument("--tags", action="store_true",
                         help="switch the studio's 3D I/O tags on before the page loads (they must show in the headset)")
     parser.add_argument("--no-emulator", action="store_true",
@@ -1050,10 +1129,22 @@ def main() -> int:
                 if args.play:
                     if not cycle:
                         raise SystemExit(f"{cell}: no sequence to play (use --cell sequence)")
-                    tl = scene.simulate_sequence(cycle)  # broadcasts the baked timeline
+                    # Either way the baked timeline is broadcast to the studio.
+                    tl = cycle() if callable(cycle) else scene.simulate_sequence(cycle)
                     wait_for("() => window.__STUDIO__.getState().playback !== null", "the baked timeline")
                     page.evaluate("() => window.__STUDIO__.getState().setPlaying(true)")
                     report["baked_s"] = tl.duration
+                if args.follow:
+                    if not args.play:
+                        raise SystemExit("--follow goes with --play: the thing is followed round the baked run")
+                    # On the desktop the view goes with the thing.
+                    page.evaluate("(name) => window.__STUDIO__.getState().setFollow(name)", args.follow)
+                    time.sleep(0.5)
+                    went = desktop_follows(page, tl, args.follow)
+                    report["follow"] = {"name": args.follow, "desktop": went}
+                    print(f"[{cell}] desktop view follows {args.follow}: {went}", flush=True)
+                    if went.get("off_m", 1.0) > 1e-3 or args.follow not in (went.get("chip") or ""):
+                        errors.append(f"the desktop view does not go with {args.follow}: {went}")
                 sc = desktop["scene"]
                 print(f"[{cell}] scene: {sc['meshes']} meshes, {sc['calls']} draw calls, {sc['triangles'] / 1000:.0f}k tris", flush=True)
                 print(f"[{cell}] desktop view: {desktop['calls']} draw calls, {desktop['triangles'] / 1000:.0f}k tris", flush=True)
@@ -1091,6 +1182,34 @@ def main() -> int:
                     print(f"[{cell}] xr view: {stats['calls']} draw calls (both eyes), {stats['triangles'] / 1000:.0f}k tris, "
                           f"head z = {xr['headHeight']:.3f} m, antialias = {xr['antialias']}, "
                           f"presenting = {stats['presenting']}", flush=True)
+                    # A colour key the desktop shows is in the headset too: the
+                    # same lines, on a card that floats over the left hand.
+                    desktop_key = page.evaluate(DESKTOP_KEY)
+                    report["xr"]["key"] = {"desktop": desktop_key, "headset": xr.get("legend")}
+                    if desktop_key or xr.get("legend"):
+                        lines = (xr.get("legend") or {}).get("lines")
+                        print(f"[{cell}] colour key in the headset: {lines}", flush=True)
+                        if lines != desktop_key:
+                            errors.append(f"the headset's colour key {lines} is not the desktop's {desktop_key}")
+                        else:
+                            hand = xr["grips"]["left"]
+                            reach = math.dist(xr["legend"]["world"], hand) if hand else None
+                            report["xr"]["key"]["from_left_grip_m"] = reach
+                            if reach is None or reach > 0.35:
+                                errors.append(f"the colour key is not on the left hand: {reach} m from its grip")
+                    if args.follow:
+                        # ... and the view that follows on the desktop leaves the
+                        # headset where its wearer stands, wherever the thing goes.
+                        pair = far_apart(tl, args.follow)
+                        origins = []
+                        for t in pair:
+                            seek(page, t)
+                            origins.append(page.evaluate("() => window.__XR__.report().origin.position"))
+                        moved = math.dist(*origins)
+                        report["follow"]["xr"] = {"origin_moved_m": moved, "follow": xr.get("follow")}
+                        print(f"[{cell}] following {args.follow} in XR: the origin moved {moved:.6f} m", flush=True)
+                        if moved > 1e-6 or xr.get("follow") != args.follow:
+                            errors.append(f"the followed view moved the headset: {report['follow']['xr']}")
                     if args.interact or args.grab:
                         helpers = interact(page, report, errors, cell, args.play, run_controls=args.interact)
                         if args.grab:
@@ -1106,6 +1225,12 @@ def main() -> int:
                     wait_for("() => window.__STUDIO__.getState().xr.presenting === false", "the session to end", 60)
                     time.sleep(1.0)
                     report["after_exit"] = page.evaluate("() => window.__RENDER_STATS__")
+                    if args.follow:
+                        back = desktop_follows(page, tl, args.follow)
+                        report["follow"]["after_exit"] = back
+                        print(f"[{cell}] back on the desktop the view follows again: off by {back.get('off_m')} m", flush=True)
+                        if back.get("off_m", 1.0) > 1e-3:
+                            errors.append(f"after the session the desktop view does not go with {args.follow}: {back}")
             finally:
                 server.stop()
                 report["errors"] = errors

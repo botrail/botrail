@@ -155,6 +155,17 @@ beside the machine for the reach to its table, so
 `bt.catalog.search_for` lists the arms that can serve it. The demo's
 `--catalog` builds the cell this way.
 
+A machine an arm loads **from the front** orders the same way. A parts
+washer's pack (category `machine.washer`) sells no side door and an
+automatic front door (an option `front_door`): the machine stands with
+two driven leaves, each on the bill under the pack's number, and
+`front_drive="manual"` takes the leaf somebody slides instead.
+
+```python
+washer = bt.parts.machine_tool(scene, "washer", catalog="sugino/jcc/jcc-104-wide", panel=None)
+hs = bt.tending.generic(scene, washer, cycle_s=55.0, cycle=True)     # works the front door
+```
+
 ### A lathe
 
 [`bt.parts.lathe`][botrail.parts.lathe] is the turning counterpart: the
@@ -216,6 +227,12 @@ on, cycle start closes it — and
 [`bt.tending.generic`][botrail.tending.generic] the vendor-neutral
 request/acknowledge most relay interfaces reduce to, with
 `signals={role: name}` to carry the maker's own tags onto the I/O list.
+It also works a machine an arm loads **from the front** — a parts washer
+whose only driven door is its front door
+(`machine_tool(door=None, front_drive="air")`): the two leaves part
+before the machine says it is ready and are both shut before it runs —
+and, with `cycle=True`, takes one part after another for as long as the
+cell keeps feeding it.
 
 In those four the machine's program is written by the template and
 machining is one step of it. [`bt.tending.haas_mfin`][botrail.tending.haas_mfin]

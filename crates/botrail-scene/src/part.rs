@@ -621,9 +621,10 @@ fn controller_row_names(scene: &Scene) -> Vec<String> {
 /// hand loaded on its own is driven by someone else's, and a frames-only
 /// body is not a machine at all — none of those get a line.
 fn needs_controller(scene: &Scene, robot: &crate::SceneRobot) -> bool {
-    // A machine tool's axes are driven by the machine's own control,
-    // which is part of the machine.
-    if scene.nc_machine(&robot.name).is_some() {
+    // A machine's mechanism — a machine tool's axes, a die casting
+    // machine's platen and plunger — is driven by the machine's own
+    // control, which is part of the machine.
+    if scene.is_machine_mechanism_named(&robot.name) {
         return false;
     }
     // The vehicle rule of `bom`: legs (a gait mount), running gear (a
@@ -1208,11 +1209,11 @@ impl Scene {
         };
 
         for robot in &self.robots {
-            // A machine tool's axes are not an article of their own: the
+            // A machine's mechanism is not an article of its own: the
             // machine is one line (the part pinned to its body), and the
             // mechanism inside it is how that line moves — unless a part
             // is pinned to the mechanism itself.
-            if self.nc_machine(&robot.name).is_some()
+            if self.is_machine_mechanism_named(&robot.name)
                 && explicit(PartTargetKind::Robot, &robot.name).is_none()
             {
                 continue;
@@ -1621,6 +1622,46 @@ mod tests {
             );
             assert!(scene.set_part("arm/controller", None, part("x")).is_err());
         }
+    }
+
+    #[test]
+    fn a_mechanism_inside_a_machine_is_the_machines_not_an_arm() {
+        // A die casting machine's platen and plunger are a robot to the
+        // engine and nothing to a buyer: the machine is one line, with no
+        // arm and no controller box beside it — once the group they stand
+        // in is pinned as a machine.
+        let mut scene = scene();
+        scene.rename_robot(0, "dcm/axes");
+        scene
+            .add_obstacle("dcm/bed", box_geometry(), Isometry3::identity())
+            .unwrap();
+        let rows = |scene: &Scene| -> Vec<String> {
+            scene
+                .bom()
+                .rows
+                .iter()
+                .map(|r| r.category.clone())
+                .collect()
+        };
+        assert!(rows(&scene).contains(&"robot".to_string()));
+        assert!(rows(&scene).contains(&"robot_controller".to_string()));
+        assert!(!scene.is_machine_mechanism(0));
+        // A group that is not a machine changes nothing ...
+        let mut fixture = part("F-1");
+        fixture.category = Some("structure.table".into());
+        scene
+            .set_part("dcm", Some(PartTargetKind::Group), fixture)
+            .unwrap();
+        assert!(!scene.is_machine_mechanism(0));
+        // ... a machine's does.
+        let mut machine = part("UB850iS2");
+        machine.category = Some("machine.die_casting".into());
+        scene
+            .set_part("dcm", Some(PartTargetKind::Group), machine)
+            .unwrap();
+        assert!(scene.is_machine_mechanism(0));
+        assert_eq!(rows(&scene), vec!["machine.die_casting".to_string()]);
+        assert!(scene.is_own_controller(0, "whichever host runs it"));
     }
 
     #[test]

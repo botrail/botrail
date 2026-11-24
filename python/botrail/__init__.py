@@ -1,6 +1,6 @@
 """botrail: ROS-free robot motion authoring with a web-based 3D studio."""
 
-from . import assembly, catalog, cloth, connections, rope, routing, gait, io, mounting, nc, paint, parts, select, seq, simready, study, tending, toolpath, tools, trace, vc, wheels
+from . import assembly, casting, catalog, cloth, connections, line, rope, routing, gait, io, mounting, nc, paint, parts, select, seq, simready, study, tending, toolpath, tools, trace, vc, wheels
 from ._core import (
     Bom,
     CellReport,
@@ -72,6 +72,8 @@ __all__ = [
     "Wheels",
     "catalog_package",
     "project_schema",
+    "casting",
+    "line",
     "catalog",
     "cloth",
     "rope",

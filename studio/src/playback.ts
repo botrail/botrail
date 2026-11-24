@@ -489,7 +489,7 @@ function nlerpQuat(
 }
 
 /** Index pair + blend factor around time `t` (clamped). */
-function bracket(times: number[], t: number): [number, number, number] {
+export function bracket(times: number[], t: number): [number, number, number] {
   const last = times.length - 1;
   if (t <= times[0]) return [0, 0, 0];
   if (t >= times[last]) return [last, last, 0];
@@ -517,6 +517,36 @@ function lerpPose(a: PoseMsg, b: PoseMsg, u: number): PoseMsg {
   };
 }
 
+/** The last of the rising `values` that is not after `k` (-1: none). */
+function lastAtOrBefore(values: number[], k: number): number {
+  let lo = 0;
+  let hi = values.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (values[mid] <= k) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
+}
+
+/** A track's pose at sample `k` of the playback grid: its own sample, or
+ * — a sparse track (`at`) — the last one it lists up to there: nothing
+ * moved in between, or the object was not drawn. */
+export function trackPoseAt(track: ObjectTrackMsg, k: number): PoseMsg {
+  const at = track.at ?? [];
+  if (at.length === 0) return track.poses[k];
+  return track.poses[Math.max(lastAtOrBefore(at, k), 0)];
+}
+
+/** Whether a track's object is drawn at sample `k`: the per-sample flags,
+ * or — a sparse track — the stretches it is shown for. */
+export function trackShownAt(track: ObjectTrackMsg, k: number): boolean {
+  const shown = track.shown ?? [];
+  if (shown.length > 0) return shown.some(([first, last]) => first <= k && k <= last);
+  const flags = track.visible ?? [];
+  return flags.length === 0 || flags[k];
+}
+
 /**
  * World poses of moving objects at time `t`, keyed by obstacle name.
  * `null` when there are no object tracks.
@@ -532,7 +562,7 @@ export function sampleObjectPoses(
   const out: Record<string, PoseMsg> = {};
   for (const track of objects.tracks) {
     // A single-pose track is a constant: the object never moves, its
-    // whole animation is the visibility flags (a carve stage).
+    // whole animation is whether it is drawn (a carve stage).
     if (track.poses.length === 1) {
       out[track.name] = track.poses[0];
       continue;
@@ -542,21 +572,20 @@ export function sampleObjectPoses(
     // stowed the pose is the drawn sample's: a stage of a part being cut
     // on a moving table hands over to the next in place, instead of
     // setting off for its rest for the frames in between.
-    const flags = track.visible ?? [];
-    const drawn = (k: number) => flags.length === 0 || flags[k];
+    const drawnLo = trackShownAt(track, lo);
     out[track.name] =
-      drawn(lo) === drawn(hi)
-        ? lerpPose(track.poses[lo], track.poses[hi], u)
-        : track.poses[drawn(lo) ? lo : hi];
+      drawnLo === trackShownAt(track, hi)
+        ? lerpPose(trackPoseAt(track, lo), trackPoseAt(track, hi), u)
+        : trackPoseAt(track, drawnLo ? lo : hi);
   }
   return out;
 }
 
 /**
  * Objects that are stowed at time `t` — waiting in a magazine or taken off
- * the line — and so should not be drawn. A track with no `visible` flags is
- * on the line throughout, which is every track a cell without magazines
- * produces.
+ * the line — and so should not be drawn. A track with no `visible` flags
+ * (and, sparse, no `shown` stretches) is on the line throughout, which is
+ * every track a cell without magazines produces.
  */
 export function sampleStowedObjects(
   objects: PlaybackTracks["objects"],
@@ -566,8 +595,7 @@ export function sampleStowedObjects(
   if (!objects || objects.times.length === 0) return stowed;
   const [lo, , ] = bracket(objects.times, t);
   for (const track of objects.tracks) {
-    const flags = track.visible ?? [];
-    if (flags.length > 0 && !flags[lo]) stowed.add(track.name);
+    if (!trackShownAt(track, lo)) stowed.add(track.name);
   }
   return stowed;
 }

@@ -15,6 +15,7 @@ studio/public-wasm/
 /**/*.usd[ac]
 examples/**/*.usd
 examples/**/*.usd[ac]
+examples/**/out
 # … and the setup sheet a machining demo writes beside its USD
 examples/**/*_setup.md
 !examples/assets/*.usd
@@ -56,3 +57,4 @@ examples/**/*_io.csv
 /machining_cell.script
 /machining_plate_cut.obj
 /machining_plate_cut.mtl
+/*assets

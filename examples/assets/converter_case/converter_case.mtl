@@ -1,0 +1,20 @@
+# materials of the converter case meshes (Kd linear RGB; Pm metallic, Pr roughness)
+newmtl cast_aluminium
+Kd 0.550 0.560 0.570
+Pm 0.90
+Pr 0.62
+
+newmtl machined_aluminium
+Kd 0.800 0.810 0.830
+Pm 1.00
+Pr 0.28
+
+newmtl die_steel
+Kd 0.340 0.360 0.390
+Pm 0.60
+Pr 0.50
+
+newmtl die_face
+Kd 0.580 0.600 0.630
+Pm 0.80
+Pr 0.32

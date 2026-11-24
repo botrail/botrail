@@ -1800,6 +1800,51 @@ interface:
     - {id: M181, role: mcode, meaning: side_door_close}
 """
 
+# A parts washer an arm loads from the front: no side door, the front
+# door sold as an automatic one.
+WASHER_MANIFEST = """
+schema_version: '0.1'
+id: sugino/jcc/jcc-104-wide/r1
+kind: spec
+category: machine.washer
+name: JCC 104 WIDE
+manufacturer:
+  name: Sugino Machine
+distribution: public
+specs:
+  wash_pressure_mpa: 50
+  mass_kg: 4300
+mechanical:
+  footprint_mm: [1600, 2700]
+  height_mm: 2500
+  mass_kg: 4300
+  mount: floor
+  envelope:
+    table: {size_mm: [600, 450], height_mm: 780}
+    head: {nose_to_table_mm: [250, 750]}
+    chamber_mm: 1300
+    doors:
+      front: {width_mm: 700, height_mm: 780, sill_mm: 740, kind: sliding}
+configuration:
+  generator: machine_tool
+  params:
+    side_door: {values: [none], default: none}
+    front_door: {values: [air, manual], default: air}
+  components:
+    - role: body
+      category: machine.washer
+      part_number: "JCC 104 WIDE"
+      mass: {base_kg: 4300.0}
+    - role: front_door
+      category: machine_tool.door
+      part_number: "Auto slide door"
+    - role: door_switch
+      category: sensor.limit_switch
+      part_number: "Door interlock switch"
+interface:
+  template: generic
+"""
+
 BUTTON_BOX_MANIFEST = """
 schema_version: '0.1'
 id: botrail/hmi/button-box-22/r1
@@ -2231,6 +2276,47 @@ def test_a_machine_with_a_lifting_window_and_an_open_top_is_read_from_its_pack(t
     # The window is sold for one side only.
     with pytest.raises(ValueError, match="door_side=left is not available"):
         bt.parts.machine_tool(plain, "nope", catalog=pack, door_side="left")
+
+
+def test_a_machine_loaded_through_its_front_door_is_read_from_its_pack(tmp_path: Path) -> None:
+    """A parts washer: the pack sells no side door and an automatic front
+    door, so the machine stands with two driven leaves an arm comes
+    through, and they are on the bill under the pack's number."""
+    scene = scene_()
+    scene.set_robot_base_pose((4.0, 0.0, 0.0))
+    pack = _pack(tmp_path, "washer", WASHER_MANIFEST)
+    washer = bt.parts.machine_tool(scene, "washer", catalog=pack, panel=None)
+    assert washer.door is None and not any(name.startswith("washer/side_door") for name in scene.obstacle_names)
+    assert washer.front_doors == ("washer/front_door/left", "washer/front_door/right")
+    assert washer.front_door_travel == pytest.approx(0.35) and washer.interface["template"] == "generic"
+    assert scene.obstacle_bounds("washer/table")[1][2] == pytest.approx(0.780)
+    by = rows(scene)
+    body = by["washer"]
+    assert (body["category"], body["model"], body["manufacturer"]) == ("machine.washer", "JCC 104 WIDE", "Sugino Machine")
+    # The two leaves are one line of two.
+    doors = by["washer/front_door/left"]
+    assert (doors["names"], doors["qty"]) == (list(washer.front_doors), 2)
+    assert (doors["category"], doors["model"], doors["manufacturer"]) == (
+        "machine_tool.door", "Auto slide door", "Sugino Machine")
+    assert doors["catalog"].startswith("sugino/jcc/jcc-104-wide/r1")
+    assert (doors["attributes"]["drive"], doors["attributes"]["stroke_mm"]) == ("air", 350)
+    # The handshake a pack like this speaks works the front door.
+    hs = bt.tending.generic(scene, washer, cycle_s=1.0)
+    assert hs.signal("door_open") == "washer/front_door/left/open"
+    # The leaf somebody slides is sold too: no axes, and its closed switch
+    # on the bill as the machine's own article.
+    plain = scene_()
+    plain.set_robot_base_pose((4.0, 0.0, 0.0))
+    by_hand = bt.parts.machine_tool(plain, "washer", catalog=pack, panel=None, front_drive="manual")
+    assert by_hand.front_doors == () and by_hand.front_door_lane == "washer/front_door/closed"
+    switch = rows(plain)["washer/front_door/closed"]
+    assert (switch["category"], switch["model"]) == ("sensor.limit_switch", "Door interlock switch")
+    assert not any(name.startswith("washer/front_door/left") for name in rows(plain))
+    # What the pack does not sell is refused: another drive, a side door.
+    with pytest.raises(ValueError, match="front_door=servo is not available"):
+        bt.parts.machine_tool(plain, "nope", catalog=pack, front_drive="servo")
+    with pytest.raises(ValueError, match="side_door=air is not available"):
+        bt.parts.machine_tool(plain, "nope", catalog=pack, door="air")
 
 
 def test_a_packs_axes_stand_the_machine_as_a_mechanism(tmp_path: Path) -> None:
