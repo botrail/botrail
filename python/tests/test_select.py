@@ -409,6 +409,72 @@ def test_catalog_robot_and_tool_rows() -> None:
     ]
 
 
+def test_payload_counts_a_robots_own_tools_once() -> None:
+    """The same tool on two robots is one line of the bill: each robot's
+    payload still counts only the tool it carries."""
+    arm = bt.Robot.from_urdf(EXAMPLES / "assets" / "simple_arm.urdf")
+    gun = bt.Robot.from_urdf(EXAMPLES / "assets" / "spray_gun.urdf")
+    scene = bt.Scene(arm.attach_tool(gun, flange=arm.tcp_link), name="a")
+    scene.add_robot(arm.attach_tool(gun, flange=arm.tcp_link), name="b", base_position=(2.0, 0.0, 0.0))
+    for robot in ("a", "b"):
+        scene.set_part(robot, manufacturer="ACME", model="SA-6", payload_kg=3.0)
+        scene.set_part(f"{robot}/tool", manufacturer="ACME", model="GUN-1", category="tool.spray_gun", mass_kg=1.2)
+    assert [(row["names"], row["qty"]) for row in scene.bom().rows[:2]] == [(["a", "b"], 2), (["a/tool", "b/tool"], 2)]
+    payload = by_key(scene.requirements()["a"])["payload_kg"]
+    assert payload.value == pytest.approx(1.2) and payload.basis == "tool 1.2 kg" and payload.status == "ok"
+
+
+def _two_armed(*, right_group: str | None = "right") -> bt.Scene:
+    """The two-armed fixture with a 0.4 kg tool on each arm and a part for
+    each to take: 0.5 kg on the left, 0.2 kg on the right."""
+    dual = bt.Robot.from_urdf(EXAMPLES / "assets" / "dual_arm_test.urdf")
+    gun = bt.Robot.from_urdf(EXAMPLES / "assets" / "spray_gun.urdf")
+    robot = dual.attach_tool(gun, group="left", flange="left_hand", prefix="l_")
+    robot = robot.attach_tool(gun, group=right_group, flange="right_hand", prefix="r_")
+    scene = bt.Scene(robot, name="pair")
+    scene.set_part("pair", manufacturer="ACME", model="TWIN-1", payload_kg=1.0)
+    for tool in ("pair/tool", "pair/tool2"):
+        scene.set_part(tool, manufacturer="ACME", model="GUN-1", category="tool.spray_gun", mass_kg=0.4)
+    scene.add_box("a", size=(0.05, 0.05, 0.05), position=(0.3, 0.3, 0.5))
+    scene.set_part("a", category="workpiece", mass_kg=0.5)
+    scene.add_box("b", size=(0.05, 0.05, 0.05), position=(0.3, -0.3, 0.5))
+    scene.set_part("b", category="workpiece", mass_kg=0.2)
+    return scene
+
+
+def test_a_dual_arm_product_asks_payload_of_its_most_loaded_arm() -> None:
+    """One line, a payload per arm: each arm carries its own tool and what
+    it grasps, and the line asks for the heavier of the two — not for both
+    tools and the heaviest part together."""
+    scene = _two_armed()
+    assert by_key(scene.requirements()["pair"])["payload_kg"].basis == "arm `left`: tool 0.4 kg"
+    scene.sequence("left").step("grip", actions=[bt.seq.attach("a", group="left")], transition=bt.seq.immediately())
+    scene.sequence("right").step("grip", actions=[bt.seq.attach("b", group="right")], transition=bt.seq.immediately())
+    payload = by_key(scene.requirements()["pair"])["payload_kg"]
+    assert payload.value == pytest.approx(0.9) and payload.status == "ok"
+    assert payload.basis == "arm `left`: tool 0.4 kg, grasps a 0.5 kg"
+    # The other arm alone: its own 0.4 kg tool and its 0.2 kg part.
+    assert by_key(scene.requirements(sequences=["right"])["pair"])["payload_kg"].value == pytest.approx(0.6)
+    # The tools are one line of two; it asks for the heaviest grasp of either arm.
+    assert by_key(scene.requirements()["pair/tool"])["payload_kg"].value == pytest.approx(0.5)
+
+
+def test_what_names_no_arm_counts_on_every_arm() -> None:
+    """A grasp whose `attach` names no arm, and a tool attached without
+    one, could be either arm's: neither is left out of an arm's load."""
+    scene = _two_armed()
+    scene.sequence("left").step("grip", actions=[bt.seq.attach("b", group="left")], transition=bt.seq.immediately())
+    scene.sequence("loose").step("grip", actions=[bt.seq.attach("a", link="r_tip")], transition=bt.seq.immediately())
+    payload = by_key(scene.requirements()["pair"])["payload_kg"]
+    assert payload.value == pytest.approx(0.9) and "grasps a 0.5 kg" in payload.basis
+    # The right arm's tool attached by its flange alone: 0.4 kg more on the left arm too.
+    scene = _two_armed(right_group=None)
+    scene.sequence("left").step("grip", actions=[bt.seq.attach("a", group="left")], transition=bt.seq.immediately())
+    payload = by_key(scene.requirements()["pair"])["payload_kg"]
+    assert payload.value == pytest.approx(1.3) and payload.status == "short"
+    assert payload.basis == "arm `left`: tool 0.8 kg, grasps a 0.5 kg"
+
+
 def test_a_machine_tool_asks_the_arm_for_reach_before_anything_is_taught() -> None:
     """The opening decides the arm: a machine's table, through its side
     door, is a reach requirement on the robot beside it — no taught pose

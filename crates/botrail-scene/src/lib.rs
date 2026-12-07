@@ -1934,11 +1934,14 @@ impl Scene {
                         Some(index) => indices.push(index),
                         // The one named group: `"tool"` exempts the whole
                         // tool subtree — mount, fingers, everything a close
-                        // brings against the part. A model that really has
-                        // a link called `tool` keeps the literal meaning
-                        // (the arm above resolved it).
+                        // brings against the part. On a robot of several
+                        // arms it is the hand of the arm that carries: the
+                        // mount every tool shares is the body, and its
+                        // subtree would exempt the other arm too. A model
+                        // that really has a link called `tool` keeps the
+                        // literal meaning (the arm above resolved it).
                         None if l == "tool" => {
-                            indices.extend(self.link_subtree(robot, model.tool_mount_link()));
+                            indices.extend(self.link_subtree(robot, model.hand_root(link)));
                         }
                         None => return Err(SceneError::UnknownLink(l.to_string())),
                     }

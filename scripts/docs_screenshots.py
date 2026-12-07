@@ -1094,6 +1094,35 @@ def main() -> None:
             print("wrote semi_humanoid.png")
             server.stop()
 
+        if want("connector_line"):
+            # ---- four dual-arm stations in a row, mid-takt: the panels between
+            # the robots, the cover and the portal round them, a lane per arm ---
+            # The robots, grippers and stops come from the catalog.
+            import tht_insertion_line_demo
+            try:
+                line, tl = tht_insertion_line_demo.bake()
+            except Exception as e:  # noqa: BLE001 — no catalog, no picture
+                print(f"skipping connector_line: {e}")
+            else:
+                server = bt.studio(line.scene, block=False, open_browser=False)
+                page.goto(server.url)
+                page.wait_for_selector("canvas")
+                page.locator(".tab", has_text="Sequence").click()
+                time.sleep(3.0)
+                page.wait_for_selector(".timeline-bands", timeout=60000)
+                page.evaluate("window.__STUDIO__.getState().setPlaying(false)")
+                page.evaluate("window.__STUDIO__.getState().seek(15.0)")
+                page.keyboard.press("Escape")  # the part card of the robot the studio opens on
+                for name, cam in (("connector_line", "{pos: [3.1, -1.7, 2.2], look: [0.25, 1.75, 1.0]}"),
+                                  ("connector_station", "{pos: [1.30, 1.00, 1.62], look: [0.12, 1.22, 0.98]}")):
+                    page.evaluate(f"window.__CAM = {cam}")
+                    time.sleep(2.0)
+                    page.screenshot(path=OUT / f"{name}.png")
+                    print(f"wrote {name}.png")
+                    # The first with a lane an arm; the second, a station close to, with the lanes folded.
+                    page.locator("button", has_text="lanes").first.click()
+                server.stop()
+
         browser.close()
 
 

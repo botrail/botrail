@@ -24,6 +24,9 @@ checked against the environment, excused against its `touch_links`.
 * `touch_links=None` allows contact with the link's whole subtree — the
   gripper. List the finger pads explicitly when the grasp squeezes *into* the
   part and only the pads should be allowed that contact.
+* `touch_links=["tool"]` allows the whole hand — palm and fingers, whichever
+  link the part hangs off. On a robot of several arms it is the hand of the
+  arm that carries.
 * `detach` freezes the object's pose where the robot holds it — release over
   a surface, not in the air.
 

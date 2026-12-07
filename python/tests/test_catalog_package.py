@@ -83,6 +83,39 @@ def test_local_identity_frames_and_offline_portable_replay(package, tmp_path, fo
     assert ns["scene"].bom().rows == bom
 
 
+@pytest.mark.parametrize("format", [None, "urdf", "usd"])
+def test_a_dual_arm_package_names_its_arms_in_either_format(tmp_path, format):
+    """`frames.arms[]` lists plain joint names. A USD import spells joints as
+    prim paths, so they resolve like the frames do — by their last segment."""
+    urdf = (Path(__file__).resolve().parents[2] / "examples/assets/dual_arm_test.urdf").read_text()
+    root = tmp_path / "pair"
+    root.mkdir()
+    (root / "model.urdf").write_text(urdf)
+    bt.Scene(bt.Robot.from_urdf_string(urdf)).export_usd(root / "model.usda", physics=True)
+    arms = [{"name": side, "base_frame": f"{side}_base", "flange_frame": f"{side}_hand",
+        "tcp_default": f"{side}_hand",
+        "joints": [f"{side}_{j}" for j in ("shoulder", "elbow", "wrist", "finger")]}
+        for side in ("left", "right")]
+    (root / "manifest.yaml").write_text(yaml.safe_dump({"id": "acme/pair/dual/r1", "kind": "model",
+        "name": "Pair", "category": "manipulator.dual_arm", "manufacturer": {"name": "ACME"},
+        "distribution": "recipe_only", "assets": {"urdf": "model.urdf", "usd": "model.usda"},
+        "frames": {"base_frame": "body", "arms": arms}}))
+    robot = bt.Robot.from_package(root, format=format)
+    assert robot.groups == ["left", "right"]
+    leaf = lambda name: name.rsplit("/", 1)[-1]
+    for arm in arms:
+        group = robot.group(arm["name"])
+        assert [leaf(j) for j in group.joints] == arm["joints"]
+        assert set(group.joints) <= set(robot.joint_names)
+        assert leaf(group.tip) == leaf(group.flange) == arm["tcp_default"]
+    # the arms survive the project under the model's own names
+    scene = bt.Scene(robot)
+    scene.save_project(tmp_path / "pair.botrail")
+    restored = bt.Scene.load_project(tmp_path / "pair.botrail").robot
+    assert restored.groups == ["left", "right"]
+    assert restored.group("right").joints == robot.group("right").joints
+
+
 def test_fingerprint_tracks_metadata_and_geometry_but_not_directory(package, tmp_path):
     original = bt.Scene(bt.Robot.from_package(package))
     before = bt.mounting.report(original).to_dict()

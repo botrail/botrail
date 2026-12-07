@@ -120,6 +120,7 @@ nav:
       - Export and replay USD: tutorials/replay-usd.md
       - Hand over the cell: tutorials/hand-over.md
       - Bolt a cover down: tutorials/assembly.md
+      - Four stations, one takt: tutorials/connector-line.md
   - Guides:
       - Robots: guides/robots.md
       - Scene and obstacles: guides/scene-and-obstacles.md

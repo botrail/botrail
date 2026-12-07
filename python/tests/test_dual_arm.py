@@ -88,6 +88,41 @@ def test_attach_defaults_to_the_groups_tip(dual: bt.Robot) -> None:
     assert scene.attachments == [("part", "right_hand")]
 
 
+def test_tool_is_the_hand_of_the_arm_that_carries(dual: bt.Robot) -> None:
+    """`touch_links="tool"` exempts the carrying arm's hand. The mount every
+    tool of a two-arm robot shares is its body, and exempting what hangs off
+    that would let the other arm through the part."""
+    scene = bt.Scene(dual)
+    (x, _y, z), _ = scene.link_pose("left_hand")
+    # A bar in the left hand, long enough to pass through the right one.
+    scene.add_box("bar", (0.02, 0.60, 0.02), (x, 0.0, z))
+    scene.attach("bar", group="left", touch_links=["tool"])
+    met = {name for pair in scene.check_collisions() for _owner, name in pair} - {"bar"}
+    assert "left_hand" not in met
+    assert {"right_hand", "right_fore"} <= met
+
+
+def test_a_grippers_joints_are_commanded_with_the_arm_that_carries_them(dual: bt.Robot) -> None:
+    """Arms declared by their own axes — the way a catalog manifest declares
+    them — leave a gripper's fingers in no group. A finger is still its
+    arm's: two programs, an arm each, may each close their own hand."""
+    robot = dual.define_group("left", tip="left_hand", joints=["left_shoulder", "left_elbow", "left_wrist"])
+    robot = robot.define_group("right", tip="right_hand", joints=["right_shoulder", "right_elbow", "right_wrist"])
+    assert "left_finger" not in robot.group("left").joints
+    scene = bt.Scene(robot)
+    for arm in ("left", "right"):
+        _reach(scene, f"{arm}_reach", arm, {f"{arm}_shoulder": 0.4})
+        sq = scene.sequence(arm)
+        sq.step(f"{arm} out", actions=[bt.seq.motion(f"{arm}_reach")])
+        sq.step(f"{arm} close", actions=[bt.seq.ramp({f"{arm}_finger": 0.4}, 0.2)])
+    tl = scene.simulate_sequences(["left", "right"])
+    end = dict(zip(robot.joint_names, tl.sample(tl.duration)))
+    assert end["left_finger"] == pytest.approx(0.4) and end["right_finger"] == pytest.approx(0.4)
+    # ... and the interlock table says whose hand it is.
+    rows = scene.interlocks(["left"]).rows
+    assert any("left_finger" in r["output"] and r["output"].endswith("/left)") for r in rows), rows
+
+
 def test_motions_carry_their_group(dual: bt.Robot) -> None:
     scene = bt.Scene(dual)
     names = dual.joint_names

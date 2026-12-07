@@ -166,7 +166,9 @@ def attach(
     ``group`` names the arm of a dual-arm robot (``link`` then defaults to
     that arm's tip). ``touch_links="tool"`` exempts the whole tool subtree
     — palm and fingers — which a closed gripper needs (the default exempts
-    only the anchor link's own chain)."""
+    only the anchor link's own chain). On a robot of several arms it is
+    the hand of the arm that carries: the other arm meeting the part is
+    still a collision."""
     action: Action = {"type": "attach", "object": obj}
     if link is not None:
         action["link"] = link

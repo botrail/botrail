@@ -32,18 +32,18 @@ fn err(message: String) -> PyErr {
     PyValueError::new_err(message)
 }
 
-/// Manifest names may be plain link names or kit alias/link names. USD
-/// prim ancestry is retained in the model, and must resolve unambiguously.
-fn resolve_frame(model: &RobotModel, name: &str) -> Option<usize> {
-    model.link_index(name).or_else(|| {
+/// Manifest names may be plain names or kit alias/names. USD prim ancestry
+/// is retained in the model's link and joint names, and must resolve
+/// unambiguously.
+fn resolve_name(names: &[&str], name: &str) -> Option<usize> {
+    names.iter().position(|n| *n == name).or_else(|| {
         let (prefix, leaf) = name.rsplit_once('/').unwrap_or(("", name));
-        let found: Vec<_> = model
-            .links
+        let found: Vec<_> = names
             .iter()
             .enumerate()
-            .filter(|(_, link)| {
-                link.name.rsplit('/').next() == Some(leaf)
-                    && (prefix.is_empty() || link.name.starts_with(&format!("{prefix}/")))
+            .filter(|(_, n)| {
+                n.rsplit('/').next() == Some(leaf)
+                    && (prefix.is_empty() || n.starts_with(&format!("{prefix}/")))
             })
             .map(|(i, _)| i)
             .collect();
@@ -53,7 +53,7 @@ fn resolve_frame(model: &RobotModel, name: &str) -> Option<usize> {
             let base: Vec<_> = found
                 .iter()
                 .copied()
-                .filter(|&i| model.links[i].name.starts_with('/'))
+                .filter(|&i| names[i].starts_with('/'))
                 .collect();
             if let [one] = base.as_slice() {
                 return Some(*one);
@@ -65,6 +65,17 @@ fn resolve_frame(model: &RobotModel, name: &str) -> Option<usize> {
             None
         }
     })
+}
+
+fn resolve_frame(model: &RobotModel, name: &str) -> Option<usize> {
+    let names: Vec<&str> = model.links.iter().map(|l| l.name.as_str()).collect();
+    resolve_name(&names, name)
+}
+
+/// A joint the manifest names (`frames.arms[].joints`), by the same rule.
+fn resolve_joint(model: &RobotModel, name: &str) -> Option<usize> {
+    let names: Vec<&str> = model.joints.iter().map(|j| j.name.as_str()).collect();
+    resolve_name(&names, name)
 }
 
 /// One `index.json` product entry, reduced to what loading needs.
@@ -441,6 +452,15 @@ fn load_package(
     for (name, tip, flange, joints) in resolved_arms {
         let tip = model.links[tip].name.clone();
         let flange = flange.map(|i| model.links[i].name.clone());
+        // Under the model's own joint names, like the frames (a USD import
+        // spells them as prim paths). A name the model does not have goes
+        // through as written, for `define_group` to refuse.
+        let joints: Vec<String> = joints
+            .iter()
+            .map(|j| {
+                resolve_joint(&model, j).map_or_else(|| j.clone(), |i| model.joints[i].name.clone())
+            })
+            .collect();
         let joint_refs: Vec<&str> = joints.iter().map(String::as_str).collect();
         model = model
             .define_group(

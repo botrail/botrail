@@ -20,7 +20,7 @@ same column. The keys, and the attribute names that answer them
 
 | requirement            | derived from                                               | answered by                                  |
 |------------------------|------------------------------------------------------------|----------------------------------------------|
-| `payload_kg`           | tool mass + the heaviest part the robot grasps; parts riding a vehicle's deck at start; a formation platform's share of the load it carries | `payload_kg`                                 |
+| `payload_kg`           | tool mass + the heaviest part the robot grasps (a dual-arm product: its most loaded arm — that arm's tools and grasps); parts riding a vehicle's deck at start; a formation platform's share of the load it carries | `payload_kg`                                 |
 | `cooperative_units`    | the platforms of a formation (`add_formation`) under one load | `cooperative_units`                          |
 | `cooperative_payload_kg` | the load a formation carries                              | `cooperative_payload_kg`                     |
 | `reach_mm`             | the farthest taught target from the base, plus a margin; the table of a machining centre (or the spindle of a lathe) in the cell, through its opening | `reach_mm`                                   |
@@ -678,6 +678,7 @@ class _Cell:
         self.bom_rows: list[dict] = list(scene.bom().rows)
         self.points = self._points(sequences)
         self._holds: dict[str, list[list[str]]] = {}
+        self._tool_arms: dict[str, dict[str, Optional[str]]] = {}
         self._mass_cache: dict[str, tuple[str, Optional[float]]] = {}
         self.cable_slack_m = 1.0
         self._routing: Optional[dict] = None
@@ -1407,6 +1408,65 @@ class _Cell:
     def tool_rows(self, robot: str) -> list[dict]:
         return [r for r in self.bom_rows if any(n.startswith(robot + "/tool") for n in r["names"])]
 
+    def tool_units(self, robot: str) -> list[tuple[str, Optional[float]]]:
+        """The robot's own tools, one by one, as `(line name, kg)`. A line
+        of the bill merges identical products, so the same gripper on two
+        robots — or on the two arms of one — is one row of two names: only
+        the names under this robot count, each once."""
+        units: list[tuple[str, Optional[float]]] = []
+        for row in self.tool_rows(robot):
+            mass = _number((row.get("attributes") or {}).get("mass_kg"))
+            units += [(n, mass) for n in row["names"] if n.startswith(robot + "/tool")]
+        return units
+
+    def tool_arms(self, robot: str) -> dict[str, Optional[str]]:
+        """Which arm each tool line of a robot hangs off (`{"yumi/tool":
+        "left", "yumi/tool2": "right"}`): the group `attach_tool(group=)`
+        named, a tool on a tool its carrier's — `None` where no arm was
+        named. Follows the names `Scene.bom` gives the lines of a robot's
+        provenance (its base, then each tool in the order it was attached)."""
+        if robot in self._tool_arms:
+            return self._tool_arms[robot]
+        arms: dict[str, Optional[str]] = {}
+        counter = 0
+
+        def walk(source, name: str, arm: Optional[str]) -> None:
+            nonlocal counter
+            if not isinstance(source, dict) or source.get("kind") != "composite":
+                return
+            walk(source.get("base"), name, arm)
+            if source.get("role") == "arm":
+                # An arm bolted to a body is a line of its own (`robot/left`),
+                # and the tools on it are that line's.
+                mounted = source.get("group") or (source.get("prefix") or "").rstrip("_") or "arm"
+                walk(source.get("tool"), f"{name}/{mounted}", mounted)
+                return
+            counter += 1
+            line = f"{name}/tool" if counter == 1 else f"{name}/tool{counter}"
+            arms[line] = source.get("group") or arm
+            walk(source.get("tool"), line, arms[line])
+
+        for entry in self.project.get("robots") or []:
+            if (entry.get("name") or self.default_robot) == robot:
+                walk(entry.get("source"), robot, None)
+        self._tool_arms[robot] = arms
+        return arms
+
+    def arm_loads(self, robot: str, arms: list[str]) -> list[tuple[str, list[tuple[str, Optional[float]]], list[list[str]]]]:
+        """What each arm of a dual-arm product carries, as `(arm, its tools,
+        its holds)`. A tool attached without naming an arm, and a grasp
+        whose `attach` names none, could be any arm's: they count on every
+        arm."""
+        on = self.tool_arms(robot)
+        units = self.tool_units(robot)
+        own = {a: self.holds_of(robot, a) for a in arms}
+        named = [hold for a in arms for hold in own[a]]
+        loose = [hold for hold in self.holds_of(robot) if hold not in named]
+        return [
+            (a, [(n, m) for n, m in units if on.get(n) == a or on.get(n) not in arms], own[a] + loose)
+            for a in arms
+        ]
+
     def robot_row(self, robot: str) -> Optional[dict]:
         for r in self.bom_rows:
             if robot in r["names"]:
@@ -1422,31 +1482,45 @@ class _Cell:
         robot, arm = self.robot_and_arm(name)
         reqs: list[Requirement] = []
         notes: list[str] = []
-        tool_mass, tool_known, has_tool = 0.0, True, False
-        for row in self.tool_rows(name):
-            has_tool = True
-            m = _number((row.get("attributes") or {}).get("mass_kg"))
-            if m is None:
-                tool_known = False
-            else:
-                tool_mass += m * int(row.get("qty") or 1)
         # A platform of a formation bears its share of the formation's load,
         # whichever crewmate holds it — not the hold.
         crew = self.crew_of(robot) if arm is None else None
-        heaviest, unknown = (None, []) if crew else self._heaviest_hold(self.holds_of(robot, arm))
         if crew:
             r, n = self._crew_share(robot, *crew)
             reqs += r
             notes += n
-        if (has_tool and tool_known) or heaviest is not None:
+        # Payload is an arm's: its tool(s) plus the heaviest thing it holds
+        # at once. A dual-arm product is one line with a payload per arm, so
+        # each arm is loaded on its own and the line asks for the most
+        # loaded arm's figure.
+        product_arms = self.arms_of(robot) if arm is None and not crew else []
+        if len(product_arms) > 1:
+            loads = self.arm_loads(robot, product_arms)
+        else:
+            loads = [("", self.tool_units(name), [] if crew else self.holds_of(robot, arm))]
+        asked: Optional[tuple[float, str]] = None
+        tool_unknown = False
+        unknown: list[str] = []
+        for label, units, holds in loads:
+            has_tool = bool(units)
+            tool_known = all(m is not None for _, m in units)
+            tool_mass = sum(m for _, m in units if m is not None)
+            heaviest, missing = self._heaviest_hold(holds)
+            tool_unknown = tool_unknown or (has_tool and not tool_known)
+            unknown += [n for n in missing if n not in unknown]
+            if not ((has_tool and tool_known) or heaviest is not None):
+                continue
             basis: list[str] = []
             if has_tool:
                 basis.append(f"tool {_fmt(tool_mass)} kg" if tool_known else "tool mass unknown")
             if heaviest is not None:
                 basis.append(f"grasps {heaviest[0]} {_fmt(heaviest[1])} kg")
             value = tool_mass + (heaviest[1] if heaviest is not None else 0.0)
-            reqs.append(Requirement("payload_kg", _round(value, 3), basis=", ".join(basis)))
-        if has_tool and not tool_known:
+            if asked is None or value > asked[0]:
+                asked = (value, (f"arm `{label}`: " if label else "") + ", ".join(basis))
+        if asked is not None:
+            reqs.append(Requirement("payload_kg", _round(asked[0], 3), basis=asked[1]))
+        if tool_unknown:
             notes.append("payload counts no tool mass — the tool has no mass_kg")
         if unknown:
             notes.append(f"payload counts no mass for {', '.join(unknown)} — give them mass_kg on set_part")

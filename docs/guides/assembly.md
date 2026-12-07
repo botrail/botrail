@@ -275,6 +275,57 @@ cycle names what the cell really came closest to, not a screw in its
 hole. Like every allowance, toolpath rapids ignore it. The allowance is
 the scene's, saved in the project and written by the Python export.
 
+## Two arms, one mate
+
+On a dual-arm robot a fit belongs to an arm. `place(..., group="left")`
+hangs the part off that arm's tip and lets that arm's hand — its alone —
+touch it; `close` and `open` name that arm's finger joints. Where both
+arms fit into one mate — connectors into one panel — the carry waits for
+its turn:
+
+```python
+placement = A.place(sq, "jack_3", motions={...}, close=close, open=open, expected=seat,
+                    touch=["panel"], group="left",
+                    announce="left/request",
+                    enter=S.all_of(S.signal("left/grant"), S.signal("panel/in_place")))
+```
+
+`announce` is the request: an internal signal raised as the part is
+lifted and dropped once the arm has cleared after the release. `enter` is
+what admits the carry — the lift's step ends only once it holds — so the
+interlock table carries it on the carry's row,
+`(DONE(left_lift_jack_3) AND (left/grant AND panel/in_place))`. Who
+answers the request is the cell's business; two rungs of a third program
+make an arbiter that grants one arm at a time:
+
+```python
+st.rung(S.all_of(S.signal("left/request"), S.not_(S.signal("right/grant")))).coil("left/grant")
+st.rung(S.all_of(S.signal("right/request"), S.not_(S.signal("left/grant")))).coil("right/grant")
+```
+
+A connector's pins meet their holes one way round. Set down a half turn
+out it stands on its spot, level and seated, so
+[`fit_report`][botrail.assembly.fit_report] also says how far round the
+seat's normal the part stands from `expected` (`turn_deg`, signed) and —
+given a tolerance, `fit_report(tl, placement, turn_deg=0.3)` — checks it
+(`checks["turn"]`). A cover that fits whichever way it is turned leaves
+the tolerance off.
+
+Two programs may each hold a step of one name — two arms, or two
+stations, each setting down a `header_1`. A
+[`Placement`][botrail.assembly.Placement] remembers the program its steps
+were appended to (`placement.program`), and `fit_report` reads it at that
+program's release.
+
+[`examples/assembly/tht_insertion_demo.py`](https://github.com/botrail/botrail/blob/main/examples/assembly/tht_insertion_demo.py)
+is this cell: a dual-arm robot sets the two USB stacks into each of nine
+boards of a panel on an indexing conveyor, an arm a connector, the arms
+picking side by side and setting in turn.
+[`tht_insertion_line_demo.py`](https://github.com/botrail/botrail/blob/main/examples/assembly/tht_insertion_line_demo.py)
+is four of it in a row: 45 connectors a panel, the order the gripper's
+fingers allow measured (`--order`), the takt read off the table of who
+sets what (`--sweep`), and the acceptance test with the documents.
+
 ## What is not simulated
 
 Threads are not contact: the rundown after the engage move is the tool's

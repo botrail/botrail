@@ -20,6 +20,7 @@ primitive-geometry arm straight from the checkout, with no downloads at all.
 | [Export and replay USD](replay-usd.md) | Baking animations for usdview/Omniverse/Blender, and playing them back | Franka |
 | [Hand over the cell](hand-over.md) | The whole document set — layout sheet, BOM, I/O list, program, USD, report — from one script | none |
 | [Bolt a cover down](assembly.md) | A bolted joint as data, the screwdriver's program beside the arm's, the tightening sheet, the interlocks and the FAT rows in the hand-over set | UR5e, RG6, stand and control box from the catalog; OnRobot dual tooling references |
+| [Four stations, one takt](connector-line.md) | A line built of one dual-arm station four times: one table of who sets what, the takt as a loop, the order the gripper allows measured and refused at teaching, a sweep over the table, scenery in and out of collision, the FAT | YuMi, Smart Gripper and emergency stop from the catalog |
 
 If you haven't yet, do the [Getting started](../getting-started/installation.md)
 pages first — they introduce the vocabulary (scenes, motions, sequences,

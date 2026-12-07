@@ -845,14 +845,16 @@ def driver(
 @dataclass
 class Placement:
     """What `place` appended: the part carried, its expected seat, the
-    step names (`steps["release"]` is where it was let go) and the
-    `seated` signal the release raises — what a fastening of the part
-    waits on."""
+    step names (`steps["release"]` is where it was let go), the `seated`
+    signal the release raises — what a fastening of the part waits on —
+    and the `program` the steps were appended to: two programs may each
+    hold a step of one name, and a fit is read off its own."""
 
     part: str
     expected: Pose
     steps: dict[str, str] = field(default_factory=dict)
     seated: str = ""
+    program: str = ""
 
 
 @dataclass
@@ -902,7 +904,10 @@ def place(
     touch: Sequence[str] = (),
     grip_s: float = 0.4,
     robot: Optional[str] = None,
+    group: Optional[str] = None,
     prefix: str = "",
+    enter: Optional[seq.Condition] = None,
+    announce: Optional[str] = None,
 ) -> Placement:
     """Appends the fit of `part` to the sequence `sq`: the taught motions
     `approach` (over the part), `down` (onto it), `up`, `carry` (over its
@@ -915,14 +920,28 @@ def place(
     is not a collision. The release raises the internal signal
     `<sequence>/<part>_seated` (`Placement.seated`): what a fastening of
     the part waits on (`fasten(after=[placement.seated])`) — a row on the
-    interlock table, not a convention."""
+    interlock table, not a convention.
+
+    `group` names the arm of a dual-arm robot that carries the part: the
+    part hangs off that arm's tip, and its hand alone may touch it — the
+    other arm meeting the part is still a collision. `close` and `open`
+    name that arm's own finger joints.
+
+    Where the mate is shared — two arms fitting into one panel, a nest a
+    conveyor brings — the carry waits for its turn. `enter` is what
+    admits it: the lift's step ends only once that holds as well, so the
+    interlock table carries it on the carry's row. `announce` names an
+    internal signal this program raises as it lifts the part and drops
+    (in a step of its own, `leave`) once it has cleared after the release
+    — the request an arbiter answers, whose answer `enter` reads."""
     S = seq
     scene = sq._scene
     for obstacle in touch:
         scene.allow_object_obstacle_contact(part, obstacle)
     seated = f"{sq.name}/{part.rsplit('/', 1)[-1]}_seated"
-    if seated not in {s for s, _ in scene.signals}:
-        scene.define_signal(seated)
+    for signal in (seated, announce):
+        if signal is not None and signal not in {s for s, _ in scene.signals}:
+            scene.define_signal(signal)
     steps: dict[str, str] = {}
 
     def step(key: str, **kwargs) -> None:
@@ -933,13 +952,16 @@ def place(
     step("approach", actions=[S.motion(_motion(motions, "approach"))])
     step("down", actions=[S.motion(_motion(motions, "down"))])
     step("grip", actions=[S.ramp(dict(close), grip_s, robot=robot)])
-    step("hold", actions=[S.attach(part, touch_links="tool", robot=robot)])
-    step("up", actions=[S.motion(_motion(motions, "up"))])
+    step("hold", actions=[S.attach(part, touch_links="tool", robot=robot, group=group)])
+    step("up", actions=[S.motion(_motion(motions, "up"))] + ([S.set_signal(announce)] if announce else []),
+         transition=None if enter is None else S.all_of(S.done(), enter))
     step("carry", actions=[S.motion(_motion(motions, "carry"))])
     step("seat", actions=[S.motion(_motion(motions, "seat"))])
     step("release", actions=[S.detach(part), S.set_signal(seated), S.ramp(dict(open), grip_s, robot=robot)])
     step("clear", actions=[S.motion(_motion(motions, "clear"))])
-    return Placement(part, expected, steps, seated)
+    if announce:
+        step("leave", actions=[S.set_signal(announce, False)])
+    return Placement(part, expected, steps, seated, sq.name)
 
 
 def fasten(
@@ -1182,18 +1204,43 @@ def fastening_report(tl, fastening: Fastening, *, tilt_deg: float = 1.0) -> list
     return rows
 
 
-def fit_report(tl, placement: Placement, *, tolerance_mm: float = 0.5, tilt_deg: float = 0.5) -> dict:
+def _turn_about(q_from: Quat, q_to: Quat, axis: Point3) -> float:
+    """How far `q_to` is turned from `q_from` about the unit `axis`, in
+    radians within (-pi, pi]: the twist of the rotation between them about
+    that axis, whatever it tilts besides."""
+    ax, ay, az, aw = q_to
+    bx, by, bz, bw = -q_from[0], -q_from[1], -q_from[2], q_from[3]
+    rx = aw * bx + ax * bw + ay * bz - az * by
+    ry = aw * by - ax * bz + ay * bw + az * bx
+    rz = aw * bz + ax * by - ay * bx + az * bw
+    rw = aw * bw - ax * bx - ay * by - az * bz
+    angle = 2.0 * math.atan2(rx * axis[0] + ry * axis[1] + rz * axis[2], rw)
+    return math.pi - (math.pi - angle) % (2.0 * math.pi)
+
+
+def fit_report(tl, placement: Placement, *, tolerance_mm: float = 0.5, tilt_deg: float = 0.5,
+               turn_deg: Optional[float] = None) -> dict:
     """Where a placed part landed against where it should (`expected`),
     at the moment it was released: `offset_mm` in the seat's plane,
     `height_mm` along its normal (positive = proud of the seat),
-    `tilt_deg`, `t_release`, and `checks` — `position` within
-    `tolerance_mm`, `tilt` within `tilt_deg`, `seated` (within the
-    tolerance along the normal)."""
+    `tilt_deg`, `turn_deg` (how far round the seat's normal it stands
+    from `expected`, signed), `t_release`, and `checks` — `position`
+    within `tolerance_mm`, `tilt` within `tilt_deg`, `seated` (within the
+    tolerance along the normal).
+
+    Which way round a part stands is checked when `turn_deg` says how
+    far it may be out: `checks["turn"]`. A cover that fits whichever way
+    it is turned leaves it off; a connector, whose pins meet their holes
+    one way round only, states it — set down a half turn out, it stands
+    on its spot, level and seated, and passes every other check."""
     (ex, ey, ez), eq = placement.expected
     normal = _rotate(eq, (0.0, 0.0, 1.0))
-    span = _span(tl, _sequence_of(tl, placement.steps["release"]), placement.steps["release"])
+    step = placement.steps["release"]
+    # The placement's own program, where the bake ran several; a bake of one does not prefix.
+    span = _span(tl, placement.program, step) if placement.program else None
+    span = span or _span(tl, _sequence_of(tl, step), step)
     if span is None:
-        raise ValueError(f"the timeline has no step {placement.steps['release']!r}: was this placement baked?")
+        raise ValueError(f"the timeline has no step {step!r}: was this placement baked?")
     release = span.start
     (px, py, pz), pq = tl.object_pose(placement.part, release + 1e-6)
     d = (px - ex, py - ey, pz - ez)
@@ -1202,14 +1249,19 @@ def fit_report(tl, placement: Placement, *, tolerance_mm: float = 0.5, tilt_deg:
     axis = _rotate(pq, (0.0, 0.0, 1.0))
     cos = max(-1.0, min(1.0, sum(a * b for a, b in zip(axis, normal))))
     tilt = math.degrees(math.acos(cos))
+    turn = math.degrees(_turn_about(eq, pq, normal))
+    checks = {
+        "position": "pass" if lateral * 1e3 <= tolerance_mm + 1e-9 else "fail",
+        "tilt": "pass" if tilt <= tilt_deg else "fail",
+        "seated": "pass" if abs(along) * 1e3 <= tolerance_mm + 1e-9 else "fail",
+    }
+    if turn_deg is not None:
+        checks["turn"] = "pass" if abs(turn) <= turn_deg + 1e-9 else "fail"
     return {
         "part": placement.part, "t_release": round(release, 3),
         "offset_mm": round(lateral * 1e3, 3), "height_mm": round(along * 1e3, 3), "tilt_deg": round(tilt, 3),
-        "checks": {
-            "position": "pass" if lateral * 1e3 <= tolerance_mm + 1e-9 else "fail",
-            "tilt": "pass" if tilt <= tilt_deg else "fail",
-            "seated": "pass" if abs(along) * 1e3 <= tolerance_mm + 1e-9 else "fail",
-        },
+        "turn_deg": round(turn, 3) + 0.0,
+        "checks": checks,
     }
 
 

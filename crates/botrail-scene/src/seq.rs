@@ -3239,7 +3239,9 @@ impl Scene {
     }
 
     /// The arm of a dual-arm robot a ramp drives: the group every target
-    /// joint belongs to. `None` when the robot has one group, the joints
+    /// joint belongs to. A joint no group drives — the finger of a gripper
+    /// bolted to an arm whose group is its own axes — counts with the arm
+    /// that carries it. `None` when the robot has one group, the joints
     /// straddle arms, or none is actuated.
     pub(crate) fn ramp_arm(&self, robot: usize, joints: &[&str]) -> Option<String> {
         let model = &self.robots()[robot].model;
@@ -3250,6 +3252,7 @@ impl Scene {
         let qs: Vec<usize> = joints
             .iter()
             .filter_map(|j| model.joint_index(j).and_then(|ji| model.joints[ji].q_index))
+            .map(|q| model.group_joint_above(q).unwrap_or(q))
             .collect();
         if qs.is_empty() {
             return None;

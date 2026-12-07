@@ -305,3 +305,121 @@ def test_screwdriver_is_an_envelope_with_its_own_stroke() -> None:
     assert fixed.dof == 0
     with pytest.raises(ValueError, match="stroke must be positive"):
         bt.tools.screwdriver(stroke=-1.0)
+
+
+# ------------------------------------------------- a fit by one arm of two
+def _fit_by_the_left_arm(**place):
+    """The dual-arm fixture's left arm carries a part hanging under its hand
+    from where it stands to a posture a swing away — `place`'s nine steps
+    over six joint moves."""
+    dual = bt.Robot.from_urdf(EXAMPLES / "assets" / "dual_arm_test.urdf")
+    scene = bt.Scene(dual)
+    names = dual.joint_names
+
+    def posture(**targets) -> list:
+        q = [0.0] * dual.dof
+        for joint, value in targets.items():
+            q[names.index(joint)] = value
+        return q
+
+    (x, y, z), _ = scene.link_pose("left_hand")
+    scene.add_box("part", (0.03, 0.03, 0.03), (x, y, z - 0.08))
+    moves = {"approach": posture(left_elbow=-0.3), "down": posture(), "up": posture(left_elbow=-0.3),
+             "carry": posture(left_shoulder=0.9, left_elbow=-0.3), "seat": posture(left_shoulder=0.9),
+             "clear": posture(left_shoulder=0.9, left_elbow=-0.3)}
+    for key, goal in moves.items():
+        scene.add_segment(f"m_{key}", goal=goal, group="left")
+    sq = scene.sequence("fit")
+    placement = A.place(sq, "part", motions={key: f"m_{key}" for key in moves}, close={"left_finger": 0.2},
+                        open={"left_finger": 0.0}, expected=((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)), **place)
+    return scene, sq, placement
+
+
+def _turned(q, degrees: float):
+    """`q` turned by `degrees` about its own +Z."""
+    import math
+
+    half = math.radians(degrees) / 2
+    (ax, ay, az, aw), (bz, bw) = q, (math.sin(half), math.cos(half))
+    return (ax * bw + ay * bz, ay * bw - ax * bz, az * bw + aw * bz, aw * bw - az * bz)
+
+
+def test_place_hangs_the_part_off_the_arm_it_names() -> None:
+    import math
+
+    scene, sq, placement = _fit_by_the_left_arm(group="left")
+    assert 'bt.seq.attach("part", touch_links=["tool"], group="left")' in scene.generate_python()
+    tl = sq.simulate()
+    start, _ = tl.object_pose("part", 0.0)
+    end, _ = tl.object_pose("part", tl.duration)
+    hand, _ = scene.link_pose_at("left_hand", tl.sample(tl.step_span(placement.steps["release"]).start))
+    # Carried by the left hand: a swing away, still the 80 mm under it.
+    assert math.dist(start, end) > 0.3 and math.dist(end, hand) == pytest.approx(0.08, abs=1e-6)
+    assert placement.seated == "fit/part_seated" and tl.signal(placement.seated).value_at(tl.duration)
+
+
+def test_fit_report_reads_which_way_round_the_part_stands() -> None:
+    _scene, sq, placement = _fit_by_the_left_arm(group="left")
+    tl = sq.simulate()
+    position, q = tl.object_pose("part", tl.duration)
+
+    def fit(expected_q, **tolerances) -> dict:
+        return A.fit_report(tl, A.Placement("part", (position, expected_q), placement.steps, placement.seated),
+                            **tolerances)
+
+    # Where it should be: every figure zero, and the turn a check only when asked.
+    on = fit(q)
+    assert (on["offset_mm"], on["height_mm"], on["tilt_deg"], on["turn_deg"]) == (0.0, 0.0, 0.0, 0.0)
+    assert on["checks"] == {"position": "pass", "tilt": "pass", "seated": "pass"}
+    assert fit(q, turn_deg=0.3)["checks"]["turn"] == "pass"
+    # Expected a tenth of a turn further round: the part stands that far short, signed.
+    short = fit(_turned(q, 36.0), turn_deg=0.3)
+    assert short["turn_deg"] == pytest.approx(-36.0, abs=1e-3) and short["checks"]["turn"] == "fail"
+    # A half turn out, a part stands on its spot, level and seated: only the turn says so.
+    backwards = fit(_turned(q, 180.0), turn_deg=0.3)
+    assert abs(backwards["turn_deg"]) == pytest.approx(180.0, abs=1e-3)
+    assert backwards["checks"] == {"position": "pass", "tilt": "pass", "seated": "pass", "turn": "fail"}
+    assert fit(_turned(q, 180.0))["checks"] == {"position": "pass", "tilt": "pass", "seated": "pass"}
+
+
+
+def test_fit_report_reads_a_placement_off_its_own_program() -> None:
+    """Two programs may each hold a step of one name — two arms each setting
+    down a part called `pin`: each fit is read at its own program's release,
+    not at the first step of that name the bake ran."""
+    dual = bt.Robot.from_urdf(EXAMPLES / "assets" / "dual_arm_test.urdf")
+    scene = bt.Scene(dual)
+    names = dual.joint_names
+
+    def posture(**targets) -> list:
+        q = [0.0] * dual.dof
+        for joint, value in targets.items():
+            q[names.index(joint)] = value
+        return q
+
+    placements = {}
+    for arm, swing in (("left", 0.9), ("right", -0.9)):
+        (x, y, z), _ = scene.link_pose(f"{arm}_hand")
+        scene.add_box(f"{arm}/pin", (0.03, 0.03, 0.03), (x, y, z - 0.08))
+        elbow, shoulder = f"{arm}_elbow", f"{arm}_shoulder"
+        moves = {"approach": posture(**{elbow: -0.3}), "down": posture(), "up": posture(**{elbow: -0.3}),
+                 "carry": posture(**{shoulder: swing, elbow: -0.3}), "seat": posture(**{shoulder: swing}),
+                 "clear": posture(**{shoulder: swing, elbow: -0.3})}
+        for key, goal in moves.items():
+            scene.add_segment(f"{arm}_{key}", goal=goal, group=arm)
+        sq = scene.sequence(arm)
+        if arm == "right":
+            sq.step("later", transition=bt.seq.elapsed(3.0))
+        placements[arm] = A.place(sq, f"{arm}/pin", motions={key: f"{arm}_{key}" for key in moves},
+                                  close={f"{arm}_finger": 0.2}, open={f"{arm}_finger": 0.0}, group=arm,
+                                  expected=((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)))
+    tl = scene.simulate_sequences(["left", "right"])
+    assert {p.program for p in placements.values()} == {"left", "right"}
+    assert placements["left"].steps == placements["right"].steps
+    for arm, placement in placements.items():
+        landed = tl.object_pose(f"{arm}/pin", tl.duration)
+        row = A.fit_report(tl, A.Placement(placement.part, landed, placement.steps, placement.seated, placement.program))
+        assert row["offset_mm"] == pytest.approx(0.0, abs=1e-6), arm
+        assert row["t_release"] == pytest.approx(tl.step_span(f"{arm}/{placement.steps['release']}").start)
+    assert tl.step_span("right/release_pin").start > tl.step_span("left/release_pin").start + 2.0
+

@@ -873,6 +873,54 @@ impl RobotModel {
         self.subtree_tool_mount(group.base)
     }
 
+    /// The joint a command to `q` is the business of: `q` itself when a
+    /// group drives it, otherwise the nearest actuated joint above it
+    /// that some group does — the arm's last axis, for the finger of a
+    /// gripper bolted to an arm whose group is its own axes. `None` when
+    /// nothing above it is in a group either.
+    pub fn group_joint_above(&self, q: usize) -> Option<usize> {
+        let groups = self.groups();
+        let mut ji = self.actuated_joints[q];
+        loop {
+            if let Some(q) = self.joints[ji].q_index {
+                if groups.iter().any(|g| g.joints.contains(&q)) {
+                    return Some(q);
+                }
+            }
+            ji = self.links[self.joints[ji].parent_link].parent_joint?;
+        }
+    }
+
+    /// The root of the hand that holds `anchor`: what `"tool"` names when
+    /// a part is attached there. A robot of one group keeps
+    /// [`RobotModel::tool_mount_link`]. On a robot of several, that link
+    /// is the body the arms hang off and its subtree is the whole robot,
+    /// the other arm included; there the hand is what the last joint
+    /// above `anchor` on some group's chain to its tip carries — the
+    /// wrist's last link, the flange, the palm and the fingers. A finger's
+    /// own joint is on no group's chain, so an anchor on a fingertip names
+    /// the same hand. An anchor that hangs off no group's chain keeps the
+    /// robot's tool mount.
+    pub fn hand_root(&self, anchor: usize) -> usize {
+        let groups = self.groups();
+        if groups.len() < 2 {
+            return self.tool_mount_link();
+        }
+        let mut link = anchor;
+        while let Some(ji) = self.links[link].parent_joint {
+            let joint = &self.joints[ji];
+            if joint.q_index.is_some()
+                && groups
+                    .iter()
+                    .any(|g| self.is_ancestor_or_self(joint.child_link, g.tip))
+            {
+                return joint.child_link;
+            }
+            link = joint.parent_link;
+        }
+        self.tool_mount_link()
+    }
+
     /// Declares (or redeclares, by name) a planning group and returns the
     /// model carrying it; the input is not modified. `tip` is the link a
     /// motion of the group places. `joints` names the actuated joints it
@@ -2635,6 +2683,75 @@ mod group_tests {
         assert_eq!(model.group_for_link(hand), Some(1));
         let body = model.root_link;
         assert_eq!(model.group_for_link(body), None);
+    }
+
+    /// A gripper bolted to a declared arm brings joints no group drives:
+    /// they are commanded with the arm that carries them.
+    #[test]
+    fn a_tools_joint_is_commanded_with_the_arm_that_carries_it() {
+        // Two arms declared by their own axes, as a catalog manifest does.
+        let model = dual()
+            .define_group(
+                "l",
+                "left_hand",
+                Some(&["left_shoulder", "left_elbow", "left_wrist"]),
+                None,
+            )
+            .unwrap()
+            .define_group(
+                "r",
+                "right_hand",
+                Some(&["right_shoulder", "right_elbow", "right_wrist"]),
+                None,
+            )
+            .unwrap();
+        let q = |name: &str| {
+            model.joints[model.joint_index(name).unwrap()]
+                .q_index
+                .unwrap()
+        };
+        let groups = model.groups();
+        assert!(!groups[0].joints.contains(&q("left_finger")));
+        assert_eq!(
+            model.group_joint_above(q("left_finger")),
+            Some(q("left_wrist"))
+        );
+        assert_eq!(
+            model.group_joint_above(q("right_finger")),
+            Some(q("right_wrist"))
+        );
+        // A joint a group drives is its own answer.
+        assert_eq!(
+            model.group_joint_above(q("left_elbow")),
+            Some(q("left_elbow"))
+        );
+        // Nothing above it in a group: no answer.
+        let one = dual().define_group("r", "right_hand", None, None).unwrap();
+        let q = |name: &str| one.joints[one.joint_index(name).unwrap()].q_index.unwrap();
+        assert_eq!(one.group_joint_above(q("left_finger")), None);
+    }
+
+    /// The hand that holds a part is the carrying arm's own. The robot's
+    /// one tool mount is the body both arms hang off: taken for the hand,
+    /// it would hand the other arm over with it.
+    #[test]
+    fn hand_root_is_the_carrying_arms_own_hand() {
+        let model = dual();
+        assert_eq!(model.tool_mount_link(), model.root_link);
+        let left = model.link_index("left_hand").unwrap();
+        let right = model.link_index("right_hand").unwrap();
+        assert_eq!(model.hand_root(left), left);
+        assert_eq!(model.hand_root(right), right);
+        // A fingertip names the same hand: a finger's own joint is on no
+        // arm's chain to its tip.
+        for finger in ["left_finger_a", "left_finger_b_link"] {
+            assert_eq!(model.hand_root(model.link_index(finger).unwrap()), left);
+        }
+        // The body hangs off no arm: the robot's tool mount, as it was.
+        assert_eq!(model.hand_root(model.root_link), model.root_link);
+        // One group: the robot's tool mount, untouched.
+        let arm = RobotModel::from_urdf_str(ARM).unwrap();
+        assert_eq!(arm.hand_root(arm.default_tcp_link()), arm.tool_mount_link());
     }
 
     /// Declaring replaces the derived groups; the default joints are the

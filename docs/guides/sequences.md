@@ -103,7 +103,10 @@ its end time — never a silent overwrite. Grasps and tracks are per arm too
 (`attach(..., group=)`, `track(..., group=)`, `untrack(group=)`), which is what
 a two-handed carry is made of: one arm `attach`es the load, the other `track`s
 it and follows wherever the first arm's planned motion takes it. Zone sensors
-can watch one arm (`watch_groups=[("oa", "left")]`).
+can watch one arm (`watch_groups=[("oa", "left")]`). A gripper bolted to an
+arm is that arm's: a ramp on its fingers is the arm's program's to command,
+and `attach(..., touch_links="tool")` names the carrying arm's hand, so the
+other arm meeting the part is still a collision.
 
 Two programs may share one dual-arm robot, an arm each — the PLC idiom of one
 task per arm — and interlock through signals and zones exactly as two robots

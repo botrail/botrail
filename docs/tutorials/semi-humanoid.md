@@ -210,7 +210,7 @@ print(bt.select.requirements(scene, timeline=tl).to_markdown())
 ```text
 | line | category | requirement | basis | provided | status |
 |---|---|---|---|---|---|
-| machine | vehicle.mobile_manipulator | payload_kg >= 0.35 | grasps carton_low 0.35 kg | 3 | ok |
+| machine | vehicle.mobile_manipulator | payload_kg >= 0.35 | arm `left`: grasps carton_top 0.35 kg | 3 | ok |
 |  |  | vertical_reach_min_mm <= 302 | lowest taught hand position 0.30 m over the floor (right, `pick_low`) | 0 | ok |
 |  |  | vertical_reach_max_mm >= 1532 | highest taught hand position 1.53 m over the floor (left, `lift_top`) | 2000 | ok |
 |  |  | arm_count >= 2 | arms taught: left, right | 2 | ok |
