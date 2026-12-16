@@ -144,6 +144,7 @@ name = "botrail-cloth"
 version = "0.15.0"
 dependencies = [
  "botrail-kin",
+ "botrail-model",
  "botrail-scene",
  "nalgebra 0.33.3",
  "rapier-cloth",
@@ -1435,6 +1436,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nedo-cpu"
+version = "0.1.0"
+source = "git+https://github.com/botrail/rapier-cloth?rev=5d2a33c4012963dff3e3f3f76d0f986914f3a351#5d2a33c4012963dff3e3f3f76d0f986914f3a351"
+dependencies = [
+ "glam 0.33.11",
+ "libm",
+ "ndarray",
+ "safetensors",
+]
+
+[[package]]
 name = "nom"
 version = "7.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1873,8 +1885,8 @@ dependencies = [
 
 [[package]]
 name = "rapier-cloth"
-version = "0.2.0"
-source = "git+https://github.com/neka-nat/rapier-cloth?rev=1c4584e69101217aecbad71ab506ec64207f8356#1c4584e69101217aecbad71ab506ec64207f8356"
+version = "0.3.0"
+source = "git+https://github.com/botrail/rapier-cloth?rev=5d2a33c4012963dff3e3f3f76d0f986914f3a351#5d2a33c4012963dff3e3f3f76d0f986914f3a351"
 dependencies = [
  "rapier-cloth-core",
  "rapier3d-f64 0.34.0",
@@ -1882,12 +1894,13 @@ dependencies = [
 
 [[package]]
 name = "rapier-cloth-core"
-version = "0.2.0"
-source = "git+https://github.com/neka-nat/rapier-cloth?rev=1c4584e69101217aecbad71ab506ec64207f8356#1c4584e69101217aecbad71ab506ec64207f8356"
+version = "0.3.0"
+source = "git+https://github.com/botrail/rapier-cloth?rev=5d2a33c4012963dff3e3f3f76d0f986914f3a351#5d2a33c4012963dff3e3f3f76d0f986914f3a351"
 dependencies = [
  "faer",
  "glam 0.33.11",
  "nalgebra 0.35.0",
+ "nedo-cpu",
  "rayon",
 ]
 
@@ -2108,6 +2121,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1f7caad094bd561859bcd467734a720c3c1f5d1f338995351fefe2190c45efed"
 dependencies = [
  "bytemuck",
+]
+
+[[package]]
+name = "safetensors"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "172dd94c5a87b5c79f945c863da53b2ebc7ccef4eca24ac63cca66a41aab2178"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -583,21 +583,12 @@ fn resolve_hits(scene: &Scene, target: &str) -> Vec<PartTargetKind> {
 /// The names the BOM gives the tools welded onto every robot — what a
 /// `PartTargetKind::Tool` part is pinned to.
 fn tool_row_names(scene: &Scene) -> Vec<String> {
-    let mut names = Vec::new();
-    for robot in &scene.robots {
-        let mut rows = Vec::new();
-        let mut tools = 0;
-        robot_lines(
-            &robot.model.source,
-            &robot.name,
-            &robot.name,
-            "robot",
-            &mut tools,
-            &mut rows,
-        );
-        names.extend(rows.into_iter().skip(1).flat_map(|row| row.names));
-    }
-    names
+    scene
+        .robots
+        .iter()
+        .flat_map(|robot| robot_lines(robot).into_iter().skip(1))
+        .flat_map(|line| line.row.names)
+        .collect()
 }
 
 /// The names the BOM gives the controller every arm needs
@@ -845,128 +836,214 @@ fn io_node_category(kind: &IoNodeKind) -> &'static str {
     }
 }
 
-/// The target a robot's line stands for: the first line a robot's
-/// provenance yields is the machine itself — pinned and selected by the
-/// instance name — and every later one a tool or a mounted arm only the
-/// bill names (`<robot>/tool`, `<robot>/left`), with no scene object.
-fn robot_line_target(robot: &str, name: &str, first: bool) -> BomTarget {
-    if first {
-        BomTarget {
-            kind: PartTargetKind::Robot,
-            name: robot.to_string(),
-            derived: false,
+/// One line a robot puts on the bill, and where its body is on the robot:
+/// `root` is the robot's link the article's own root is — the robot's
+/// root for the machine itself, the link a tool or a mounted arm is
+/// welded on by.
+struct RobotLine {
+    row: BomRow,
+    root: String,
+}
+
+/// The BOM lines a robot's provenance implies, the machine's own first: a
+/// catalog package is a fully identified line, a composite is its base
+/// plus its tool(s), a bare URDF/USD robot is an unidentified line under
+/// the instance name.
+fn robot_lines(robot: &crate::SceneRobot) -> Vec<RobotLine> {
+    let model = &robot.model;
+    let mut walk = RobotWalk {
+        robot: &robot.name,
+        tools: 0,
+        lines: Vec::new(),
+    };
+    walk.visit(
+        &model.source,
+        &robot.name,
+        "robot",
+        &model.links[model.root_link].name,
+        "",
+    );
+    walk.lines
+}
+
+/// The walk down a robot's provenance that names its lines.
+struct RobotWalk<'a> {
+    /// The instance name every line hangs off.
+    robot: &'a str,
+    /// The tools met so far: they number through the whole stack
+    /// (`arm/tool`, `arm/tool2`, `arm/tool2/tool3`).
+    tools: usize,
+    lines: Vec<RobotLine>,
+}
+
+impl RobotWalk<'_> {
+    /// The target a line stands for: the first line a robot's provenance
+    /// yields is the machine itself — pinned and selected by the instance
+    /// name — and every later one a tool or a mounted arm only the bill
+    /// names (`<robot>/tool`, `<robot>/left`), with no scene object.
+    fn target(&self, name: &str) -> BomTarget {
+        if self.lines.is_empty() {
+            BomTarget {
+                kind: PartTargetKind::Robot,
+                name: self.robot.to_string(),
+                derived: false,
+            }
+        } else {
+            BomTarget {
+                kind: PartTargetKind::Tool,
+                name: name.to_string(),
+                derived: true,
+            }
         }
-    } else {
-        BomTarget {
-            kind: PartTargetKind::Tool,
-            name: name.to_string(),
-            derived: true,
+    }
+
+    /// `name` is the line's own name, `root` the robot's link this part's
+    /// root is, and `prefix` what the welds above it put before every one
+    /// of its link names.
+    fn visit(
+        &mut self,
+        source: &botrail_model::RobotSource,
+        name: &str,
+        role_category: &str,
+        root: &str,
+        prefix: &str,
+    ) {
+        use botrail_model::RobotSource;
+        match source {
+            RobotSource::Catalog {
+                id, revision, meta, ..
+            } => {
+                let attributes: BTreeMap<String, PartAttr> = meta
+                    .specs
+                    .iter()
+                    .map(|(k, v)| (k.clone(), PartAttr::Number(*v)))
+                    .collect();
+                let target = self.target(name);
+                self.lines.push(RobotLine {
+                    row: BomRow {
+                        category: meta
+                            .category
+                            .clone()
+                            .unwrap_or_else(|| role_category.to_string()),
+                        names: vec![name.to_string()],
+                        manufacturer: meta.manufacturer.clone(),
+                        model: meta.product.clone(),
+                        catalog: Some(CatalogRef {
+                            id: id.clone(),
+                            revision: Some(revision.clone()),
+                        }),
+                        qty: 1,
+                        description: None,
+                        attributes,
+                        order: meta.order.clone(),
+                        targets: vec![target],
+                    },
+                    root: root.to_string(),
+                });
+            }
+            RobotSource::Composite {
+                base,
+                tool,
+                mount,
+                prefix: welded,
+                role,
+                group,
+                ..
+            } => {
+                self.visit(base, name, role_category, root, prefix);
+                // The welded part's own root, as the composite names it.
+                let prefix = format!("{prefix}{}", welded.as_deref().unwrap_or(""));
+                let root = format!("{prefix}{mount}");
+                let (name, role_category) = match role {
+                    // An arm bolted to a body is a robot of its own on the
+                    // bill, named after its group (`pair/left`), not a tool.
+                    botrail_model::MountRole::Arm => {
+                        let arm = group
+                            .clone()
+                            .or_else(|| {
+                                welded
+                                    .as_deref()
+                                    .map(|p| p.trim_end_matches('_').to_string())
+                            })
+                            .unwrap_or_else(|| "arm".to_string());
+                        (format!("{name}/{arm}"), "robot")
+                    }
+                    botrail_model::MountRole::Tool => {
+                        self.tools += 1;
+                        let tool = if self.tools == 1 {
+                            format!("{name}/tool")
+                        } else {
+                            format!("{name}/tool{}", self.tools)
+                        };
+                        (tool, "tool")
+                    }
+                };
+                self.visit(tool, &name, role_category, &root, &prefix);
+            }
+            // A URDF that is nothing but frames — the bare body `dual_arm`
+            // hangs two arms off — is not something to buy.
+            RobotSource::UrdfXml(xml)
+                if !xml.contains("<joint")
+                    && !xml.contains("<visual")
+                    && !xml.contains("<collision") => {}
+            RobotSource::UrdfXml(_) | RobotSource::Usd { .. } => {
+                let target = self.target(name);
+                self.lines.push(RobotLine {
+                    row: BomRow {
+                        category: role_category.to_string(),
+                        names: vec![name.to_string()],
+                        manufacturer: None,
+                        model: None,
+                        catalog: None,
+                        qty: 1,
+                        description: None,
+                        attributes: BTreeMap::new(),
+                        order: None,
+                        targets: vec![target],
+                    },
+                    root: root.to_string(),
+                });
+            }
         }
     }
 }
 
-/// The BOM lines a robot's provenance implies: a catalog package is a
-/// fully identified line, a composite is its base plus its tool(s), a bare
-/// URDF/USD robot is an unidentified line under the instance name.
-/// `robot` is the instance name every line hangs off; `name` the line's own.
-fn robot_lines(
-    source: &botrail_model::RobotSource,
-    robot: &str,
-    name: &str,
-    role_category: &str,
-    tool_counter: &mut usize,
-    out: &mut Vec<BomRow>,
-) {
-    use botrail_model::RobotSource;
-    match source {
-        RobotSource::Catalog {
-            id, revision, meta, ..
-        } => {
-            let attributes: BTreeMap<String, PartAttr> = meta
-                .specs
-                .iter()
-                .map(|(k, v)| (k.clone(), PartAttr::Number(*v)))
-                .collect();
-            let target = robot_line_target(robot, name, out.is_empty());
-            out.push(BomRow {
-                category: meta
-                    .category
-                    .clone()
-                    .unwrap_or_else(|| role_category.to_string()),
-                names: vec![name.to_string()],
-                manufacturer: meta.manufacturer.clone(),
-                model: meta.product.clone(),
-                catalog: Some(CatalogRef {
-                    id: id.clone(),
-                    revision: Some(revision.clone()),
-                }),
-                qty: 1,
-                description: None,
-                attributes,
-                order: meta.order.clone(),
-                targets: vec![target],
-            });
-        }
-        RobotSource::Composite {
-            base,
-            tool,
-            role: botrail_model::MountRole::Arm,
-            group,
-            prefix,
-            ..
-        } => {
-            robot_lines(base, robot, name, role_category, tool_counter, out);
-            // An arm bolted to a body is a robot of its own on the bill,
-            // named after its group (`pair/left`), not a tool.
-            let arm = group
-                .clone()
-                .or_else(|| {
-                    prefix
-                        .as_deref()
-                        .map(|p| p.trim_end_matches('_').to_string())
-                })
-                .unwrap_or_else(|| "arm".to_string());
-            robot_lines(
-                tool,
-                robot,
-                &format!("{name}/{arm}"),
-                "robot",
-                tool_counter,
-                out,
-            );
-        }
-        RobotSource::Composite { base, tool, .. } => {
-            robot_lines(base, robot, name, role_category, tool_counter, out);
-            *tool_counter += 1;
-            let tool_name = if *tool_counter == 1 {
-                format!("{name}/tool")
-            } else {
-                format!("{name}/tool{tool_counter}")
-            };
-            robot_lines(tool, robot, &tool_name, "tool", tool_counter, out);
-        }
-        // A URDF that is nothing but frames — the bare body `dual_arm`
-        // hangs two arms off — is not something to buy.
-        RobotSource::UrdfXml(xml)
-            if !xml.contains("<joint")
-                && !xml.contains("<visual")
-                && !xml.contains("<collision") => {}
-        RobotSource::UrdfXml(_) | RobotSource::Usd { .. } => {
-            let target = robot_line_target(robot, name, out.is_empty());
-            out.push(BomRow {
-                category: role_category.to_string(),
-                names: vec![name.to_string()],
-                manufacturer: None,
-                model: None,
-                catalog: None,
-                qty: 1,
-                description: None,
-                attributes: BTreeMap::new(),
-                order: None,
-                targets: vec![target],
-            })
+/// The tool line each link of a robot belongs to, in link order: the name
+/// of the line it came into the robot with (`arm/tool2`, `pair/right` — a
+/// [`PartTargetKind::Tool`] target of the bill), `None` for the machine's
+/// own links. A link is part of the article whose root it hangs from,
+/// nearest first — fingers welded onto a gripper's jaws are their own
+/// line, not the gripper's. What a viewer needs to say which product is
+/// under the pointer: the arm, or the gripper on its flange.
+pub fn link_tools(robot: &crate::SceneRobot) -> Vec<Option<String>> {
+    let model = &robot.model;
+    // The link each line's body starts at; the machine's own line (the
+    // first) owns its links as `None`.
+    let mut owner: Vec<Option<Option<String>>> = vec![None; model.links.len()];
+    for (i, line) in robot_lines(robot).into_iter().enumerate() {
+        if let Some(root) = model.link_index(&line.root) {
+            owner[root] = Some((i > 0).then(|| line.row.names[0].clone()));
         }
     }
+    let mut parent = vec![None; model.links.len()];
+    for joint in &model.joints {
+        parent[joint.child_link] = Some(joint.parent_link);
+    }
+    (0..model.links.len())
+        .map(|link| {
+            // Up the tree to the nearest link a line starts at; a link
+            // count bounds the climb.
+            let mut at = Some(link);
+            for _ in 0..model.links.len() {
+                let Some(i) = at else { break };
+                if let Some(line) = &owner[i] {
+                    return line.clone();
+                }
+                at = parent[i];
+            }
+            None
+        })
+        .collect()
 }
 
 /// Merges identical products, keeping first-seen order.
@@ -1218,16 +1295,10 @@ impl Scene {
             {
                 continue;
             }
-            let mut robot_rows = Vec::new();
-            let mut tools = 0;
-            robot_lines(
-                &robot.model.source,
-                &robot.name,
-                &robot.name,
-                "robot",
-                &mut tools,
-                &mut robot_rows,
-            );
+            let mut robot_rows: Vec<BomRow> = robot_lines(robot)
+                .into_iter()
+                .map(|line| line.row)
+                .collect();
             if let Some(part) = explicit(PartTargetKind::Robot, &robot.name) {
                 if let Some(first) = robot_rows.first_mut() {
                     first.apply(part);
@@ -1848,6 +1919,159 @@ mod tests {
         // The set's controller is identified through the arm's package.
         assert!(!bom.rows[1].is_unidentified());
         assert!(bom.rows[2].is_unidentified());
+    }
+
+    /// A gripper on an adapter plate on the arm, a finger bolted to its
+    /// jaw: every link is on the line of the article it came with, under
+    /// the name the bill gives that line — and the machine's own links say
+    /// nothing. The wire carries the same.
+    #[test]
+    fn links_name_the_tool_line_they_came_with() {
+        let part = |xml: &str| RobotModel::from_urdf_str(xml).unwrap();
+        let adapter = part(
+            r#"<robot name="adapter">
+  <link name="plate"><collision><geometry><box size="0.05 0.05 0.01"/></geometry></collision></link>
+  <link name="plate_tcp"/>
+  <joint name="plate_tcp_joint" type="fixed"><parent link="plate"/><child link="plate_tcp"/></joint>
+</robot>"#,
+        );
+        let gripper = part(
+            r#"<robot name="gripper">
+  <link name="mount"><collision><geometry><box size="0.04 0.04 0.04"/></geometry></collision></link>
+  <link name="jaw"/>
+  <joint name="slide" type="prismatic">
+    <parent link="mount"/><child link="jaw"/><axis xyz="1 0 0"/>
+    <limit lower="0" upper="0.01" effort="1" velocity="1"/>
+  </joint>
+</robot>"#,
+        );
+        let finger = part(
+            r#"<robot name="finger">
+  <link name="finger"><collision><geometry><box size="0.01 0.01 0.05"/></geometry></collision></link>
+</robot>"#,
+        );
+        let hand = gripper
+            .mount(
+                &finger,
+                "jaw",
+                Isometry3::identity(),
+                Some("left_"),
+                botrail_model::MountRole::Arm,
+                None,
+            )
+            .unwrap();
+        let robot = part(URDF)
+            .attach_tool(
+                &adapter,
+                Some("l1"),
+                None,
+                Isometry3::identity(),
+                Some("plate_tcp"),
+                None,
+                None,
+            )
+            .unwrap()
+            .attach_tool(
+                &hand,
+                Some("plate_tcp"),
+                None,
+                Isometry3::identity(),
+                None,
+                Some("g_"),
+                None,
+            )
+            .unwrap();
+        let scene = Scene::new(Arc::new(robot));
+        let robot = &scene.robots()[0];
+        let links: Vec<(&str, Option<String>)> = robot
+            .model
+            .links
+            .iter()
+            .map(|l| l.name.as_str())
+            .zip(link_tools(robot))
+            .collect();
+        let tool = |name: &str| Some(name.to_string());
+        assert_eq!(
+            links,
+            vec![
+                ("base", None),
+                ("l1", None),
+                ("plate", tool("arm/tool")),
+                ("plate_tcp", tool("arm/tool")),
+                ("g_mount", tool("arm/tool2")),
+                ("g_jaw", tool("arm/tool2")),
+                ("g_left_finger", tool("arm/tool2/left")),
+            ]
+        );
+        // Every name is a tool line of the bill, and every tool line of
+        // the bill has links.
+        let mut named: Vec<String> = links.iter().filter_map(|(_, t)| t.clone()).collect();
+        named.dedup();
+        let on_the_bill: Vec<String> = scene
+            .bom()
+            .rows
+            .iter()
+            .flat_map(|r| &r.targets)
+            .filter(|t| t.kind == PartTargetKind::Tool)
+            .map(|t| t.name.clone())
+            .collect();
+        assert_eq!(named, on_the_bill);
+
+        let wire = crate::wire::SceneDescriptionMsg::from_scene(
+            &scene,
+            |_| (String::new(), String::new()),
+            |_| None,
+        );
+        let sent: Vec<Option<&str>> = wire.robots[0]
+            .links
+            .iter()
+            .map(|l| l.tool.as_deref())
+            .collect();
+        assert_eq!(
+            sent,
+            links.iter().map(|(_, t)| t.as_deref()).collect::<Vec<_>>()
+        );
+        // A machine's own link carries no `tool` key at all.
+        let json = serde_json::to_value(&wire.robots[0].links[0]).unwrap();
+        assert!(json.get("tool").is_none(), "{json}");
+    }
+
+    /// Two arms on a bare body: the body is nothing to buy, so the first
+    /// arm is the robot's own line and only the second is named.
+    #[test]
+    fn a_mounted_arm_is_named_and_the_first_is_the_robot() {
+        let arm = RobotModel::from_urdf_str(URDF).unwrap();
+        let pair = RobotModel::dual_arm(
+            None,
+            &arm,
+            &arm,
+            None,
+            Isometry3::identity(),
+            None,
+            Isometry3::translation(0.0, 0.5, 0.0),
+        )
+        .unwrap();
+        let scene = Scene::new(Arc::new(pair));
+        let robot = &scene.robots()[0];
+        let name = robot.name.clone();
+        let links: Vec<(&str, Option<String>)> = robot
+            .model
+            .links
+            .iter()
+            .map(|l| l.name.as_str())
+            .zip(link_tools(robot))
+            .collect();
+        let right = Some(format!("{name}/right"));
+        assert_eq!(
+            links,
+            vec![
+                ("body", None),
+                ("left_base", None),
+                ("left_l1", None),
+                ("right_base", right.clone()),
+                ("right_l1", right),
+            ]
+        );
     }
 
     #[test]

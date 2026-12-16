@@ -114,7 +114,11 @@ raises MOTION, still says what the arm is. Fold it with ▾ or Esc; the
 studio remembers which shape you keep. Resting the pointer on a body
 names it beside the cursor (`sensor · gate_curtain · KEYENCE GL-R22L`),
 through the group a prim belongs to, and never over what is already
-selected.
+selected. On a robot it names the article under the pointer rather than
+the machine as a whole: the gripper on an arm's flange reads
+`tool · arm/tool · Robotiq 2F-85` — the line the bill gives it, cups
+and fingers bolted onto it each their own — even while the arm it hangs
+off is the selection.
 
 ### Following
 

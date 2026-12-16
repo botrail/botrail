@@ -1,4 +1,4 @@
-import type { BomLineMsg, BomTarget, PartTargetKind } from "./protocol";
+import type { BomLineMsg, BomTarget, LinkMsg, PartTargetKind } from "./protocol";
 import type { Selection } from "./store";
 
 /**
@@ -93,6 +93,21 @@ export function identityOf(
     }
   }
   return null;
+}
+
+/** What a link of a robot is on the bill: the tool line it came into the
+ * robot with (`arm/tool2` — the gripper on the flange, not the arm) when
+ * the bill has that line, else the robot itself. A machine whose
+ * mechanism is no article of its own has no tool lines either. */
+export function linkTarget(
+  index: BomIndex,
+  robot: string,
+  link: Pick<LinkMsg, "tool"> | undefined,
+): { kind: PartTargetKind; name: string } {
+  const tool = link?.tool;
+  return tool && lookup(index, "tool", tool)
+    ? { kind: "tool", name: tool }
+    : { kind: "robot", name: robot };
 }
 
 /** The identity of what is selected, if the bill has a line for it. */

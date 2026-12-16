@@ -15,10 +15,10 @@ board — and the panel goes on to be soldered from below. The scene follows
 a published factory tour of such a line; who sets what, the panel, the
 trays and the timing are the example's own. The board's dimensions are
 read off the mechanical drawing its maker publishes for any use — the
-Raspberry Pi 4 Model B's — numbers only, in
-[`_sbc_board.py`](https://github.com/botrail/botrail/blob/main/examples/assembly/_sbc_board.py);
-nothing else of the board is drawn. (Raspberry Pi is a trademark of
-Raspberry Pi Ltd.)
+Raspberry Pi 4 Model B's — and collected in
+[`_sbc_board.py`](https://github.com/botrail/botrail/blob/main/examples/assembly/_sbc_board.py).
+The surface-mount packages and traces are illustrative. Raspberry Pi is a
+trademark of Raspberry Pi Ltd.
 
 One station of it is [`tht_insertion_demo.py`](https://github.com/botrail/botrail/blob/main/examples/assembly/tht_insertion_demo.py):
 one robot of two arms, a program an arm, both setting into the same panel
@@ -202,20 +202,28 @@ or a shape of [the library](../guides/standard-parts.md#shapes-a-box-cannot-draw
 over one:
 
 ```python
---8<-- "examples/assembly/_tht_line_scenery.py:46:50"
+--8<-- "examples/assembly/_tht_line_scenery.py:47:51"
 ```
 
 The trays are full: the connectors an arm does not take this panel stand in
 their places beside the ones it does, in collision, and the fingers pass
-them by 2 mm. The boards on a panel are drawn — nine plates that ride with
-it — while the panel stays the one box the conveyor carries and the
-connectors seat in.
+them by 2 mm. The conveyor carries a panel with nine populated boards.
+Slots between the boards leave narrow breakaway tabs visible at the outfeed.
+One box spanning the panel supplies the collision surface for insertion.
+
+The operator displays show the station's primary connector and highlight its
+footprint in amber.
 
 ![A station close to: two arms low over a panel, trays of connectors at the robot's sides, a touch panel and an emergency stop on the conveyor's cover](../assets/studio/connector_station.png)
 
 (The red slab over the panel is the studio drawing a sensor: the zone of the
 robot's controller that says an arm is low over the panel — on, here, for
 both arms, each at its own end.)
+
+On the panel at the outfeed, the blue and black tongues distinguish the two
+USB stacks. Behind them, the long header has two rows of twenty pins.
+
+![Completed panel at the outfeed, showing the populated boards, open network jacks, stacked USB sockets and pin headers](../assets/studio/connector_panel.png)
 
 What is built for the line is on the bill beside what is bought
 ([`set_part`][botrail.Scene.set_part]): four robots, eight grippers and

@@ -73,5 +73,6 @@ python-source = "python"
 # file. scripts/check_wheel.py verifies every release and CI wheel.
 include = [
     { path = "botrail/_studio/**/*", format = "wheel" },
+    { path = "botrail/_licenses/rapier-cloth/*", format = "wheel" },
     { path = "botrail/_licenses/rapier-rope/*", format = "wheel" },
 ]

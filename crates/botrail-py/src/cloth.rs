@@ -4,7 +4,8 @@
 
 use botrail_cloth::pass::{ClothPass, Grip, GripperBinding};
 use botrail_cloth::{
-    ClothShape, ClothSpec, GarmentLayers, NeckShape, Pad, SeamJoin, TShirtPattern,
+    ClothShape, ClothSolver, ClothSpec, FixedCollider, GarmentLayers, NeckShape, Pad, SeamJoin,
+    TShirtPattern,
 };
 use botrail_scene::Scene;
 use serde::Deserialize;
@@ -26,6 +27,12 @@ pub struct ClothDecl {
     pub name: String,
     /// `tshirt` or `sheet`.
     pub kind: String,
+    #[serde(default)]
+    pub solver: Option<String>,
+    #[serde(default)]
+    pub fixed_colliders: Vec<String>,
+    #[serde(default)]
+    pub initial_clearance: f64,
     /// A sheet's `(width, length)`.
     #[serde(default)]
     pub size: Option<[f64; 2]>,
@@ -144,6 +151,46 @@ impl PassDecl {
     pub fn spec(&self, scene: &Scene) -> Result<(ClothSpec, Option<f64>), String> {
         let c = &self.cloth;
         let mut spec = ClothSpec::default();
+        if !c.initial_clearance.is_finite() || c.initial_clearance < 0. {
+            return Err("initial_clearance must be a finite nonnegative height in metres".into());
+        }
+        spec.initial_clearance = c.initial_clearance;
+        spec.solver = one_of(
+            "cloth solver",
+            c.solver.as_deref(),
+            &[
+                ("implicit", ClothSolver::Implicit),
+                ("nedo_compact", ClothSolver::NedoCompact),
+            ],
+        )?;
+        if spec.solver == ClothSolver::NedoCompact {
+            if c.kind != "sheet" {
+                return Err("NeDO Compact requires a sheet".into());
+            }
+            spec.max_iterations = 24;
+        }
+        for name in &c.fixed_colliders {
+            let obstacle = scene
+                .obstacles()
+                .iter()
+                .find(|o| &o.name == name)
+                .ok_or_else(|| format!("unknown cloth collider {name}"))?;
+            if !obstacle.enabled
+                || matches!(obstacle.geometry, botrail_model::Geometry::Mesh { .. })
+            {
+                return Err(format!(
+                    "cloth collider {name} must be an enabled box, cylinder or sphere"
+                ));
+            }
+            if spec.fixed_colliders.iter().any(|c| &c.name == name) {
+                return Err(format!("duplicate cloth collider {name}"));
+            }
+            spec.fixed_colliders.push(FixedCollider {
+                name: name.clone(),
+                pose: obstacle.pose,
+                geometry: obstacle.geometry.clone(),
+            });
+        }
         if let Some(v) = c.thickness {
             spec.thickness = v;
         }

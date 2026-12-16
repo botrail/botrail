@@ -6,7 +6,7 @@ and where its connectors stand are read off a mechanical drawing its maker
 publishes for any use (Raspberry Pi 4 Model B,
 https://datasheets.raspberrypi.com/rpi4/raspberry-pi-4-mechanical-drawing.pdf
 and its DXF: the `PARTS_TOP` outlines and the `Z=` heights) — numbers only.
-Nothing else of the board is drawn here: no chips, no silk, no logo.
+The surface-mount packages, traces and pads in the demo are illustrative.
 Raspberry Pi is a trademark of Raspberry Pi Ltd.
 
 What the drawing does not state is this example's own and says so: the

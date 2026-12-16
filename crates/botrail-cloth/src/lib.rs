@@ -51,10 +51,62 @@ pub enum ClothShape {
     Sheet { size: [f64; 2], spacing: f64 },
 }
 
+/// Rigid scenery sharing the cell's collision geometry and world pose.
+#[derive(Debug, Clone)]
+pub struct FixedCollider {
+    pub name: String,
+    pub pose: Isometry3<f64>,
+    pub geometry: botrail_model::Geometry,
+}
+
+impl FixedCollider {
+    fn build(&self) -> Result<ColliderBuilder, ClothCellError> {
+        use botrail_model::Geometry;
+        let pose = to_pose(&self.pose);
+        let collider = match &self.geometry {
+            Geometry::Box { size } => {
+                ColliderBuilder::cuboid(size.x / 2., size.y / 2., size.z / 2.)
+            }
+            Geometry::Cylinder { radius, length } => {
+                // Particle contact supports convex hulls. Inscribe the two rims in
+                // the authored Z-axis cylinder. Maximum radial error is r*(1-cos(pi/48)).
+                let mut points = Vec::with_capacity(96);
+                for i in 0..48 {
+                    let (s, c) = (std::f64::consts::TAU * f64::from(i) / 48.).sin_cos();
+                    for z in [-length / 2., length / 2.] {
+                        points.push(Vec3::new(radius * c, radius * s, z));
+                    }
+                }
+                ColliderBuilder::convex_hull(&points).ok_or_else(|| {
+                    ClothCellError::Pass(format!("invalid cylinder dimensions for {}", self.name))
+                })?
+            }
+            Geometry::Sphere { radius } => ColliderBuilder::ball(*radius),
+            Geometry::Mesh { .. } => {
+                return Err(ClothCellError::Pass(format!(
+                    "cloth collider {} needs a box, cylinder or sphere",
+                    self.name
+                )))
+            }
+        };
+        Ok(collider.position(pose))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClothSolver {
+    Implicit,
+    NedoCompact,
+}
+
 /// The cloth and its shell, in metres, kilograms and seconds.
 #[derive(Debug, Clone)]
 pub struct ClothSpec {
     pub shape: ClothShape,
+    pub solver: ClothSolver,
+    /// Initial clearance of a prepositioned sheet above its support.
+    pub initial_clearance: f64,
+    pub fixed_colliders: Vec<FixedCollider>,
     /// World position (Z-up) of the cloth's centre. With a support surface,
     /// `z` is replaced by the resting height above it.
     pub origin: [f64; 3],
@@ -83,6 +135,9 @@ impl Default for ClothSpec {
     fn default() -> Self {
         ClothSpec {
             shape: ClothShape::TShirt(TShirtPattern::default()),
+            solver: ClothSolver::Implicit,
+            initial_clearance: 0.0,
+            fixed_colliders: Vec::new(),
             origin: [0.0; 3],
             yaw: 0.0,
             thickness: 0.000318,
@@ -198,7 +253,7 @@ fn layout(spec: &ClothSpec, table_top: Option<f64>) -> Result<Layout, ClothCellE
     let mut origin = to_sim(spec.origin);
     if let Some(top) = table_top {
         // Lowest layer half a thickness plus one band above the surface.
-        origin.y = top + 0.5 * spec.thickness + spec.band;
+        origin.y = top + 0.5 * spec.thickness + spec.band + spec.initial_clearance;
     }
     let turn = Rotation::from_axis_angle(Vec3::Y, spec.yaw);
     match &spec.shape {
@@ -384,6 +439,11 @@ impl ClothCell {
                     .friction(spec.friction),
             );
         }
+        for fixed in &spec.fixed_colliders {
+            rigid
+                .colliders
+                .insert(fixed.build()?.friction(spec.friction));
+        }
         let mut world = RapierClothWorld::new(id);
         world.solver_settings.max_contacts = 1 << 20;
         let triangles = mesh.triangles().to_vec();
@@ -391,7 +451,11 @@ impl ClothCell {
             mesh,
             ClothMaterial {
                 surface_density: spec.surface_density,
-                damping: 0.0,
+                damping: if spec.solver == ClothSolver::NedoCompact {
+                    1.25
+                } else {
+                    0.0
+                },
                 friction: spec.friction,
                 contact_radius: spec.thickness * 0.5,
                 ..Default::default()
@@ -399,39 +463,59 @@ impl ClothCell {
         )
         .map_err(cloth_err)?;
         cloth.set_positions(&placed).map_err(cloth_err)?;
-        cloth
-            .set_contact_settings(Some(ClothContactSettings {
-                thickness: spec.thickness,
-                activation_margin: spec.band,
-                static_friction: spec.friction,
-                kinetic_friction: spec.friction,
-                self_collision: true,
-                continuous_self_collision: true,
-                rigid_surface_collision: true,
-                continuous_rigid_collision: true,
-                limits: CollisionLimits {
-                    candidate_pairs: 400_000_000,
-                    ccd_checks: 400_000_000,
-                    retained_contacts: 1 << 20,
-                },
-            }))
-            .map_err(cloth_err)?;
-        cloth
-            .set_implicit_solver(Some(ImplicitSettings {
-                execution: if spec.workers >= 4 {
-                    ImplicitExecution::Parallel4
-                } else {
-                    ImplicitExecution::Serial
-                },
-                max_iterations: spec.max_iterations,
-                material: ShellMaterial {
-                    warp_stiffness: spec.warp_stiffness,
-                    weft_stiffness: spec.weft_stiffness,
-                    ..Default::default()
-                },
-                ..Default::default()
-            }))
-            .map_err(cloth_err)?;
+        match spec.solver {
+            ClothSolver::NedoCompact => {
+                if !matches!(spec.shape, ClothShape::Sheet { .. }) {
+                    return Err(ClothCellError::Pass("NeDO Compact requires a sheet".into()));
+                }
+                cloth
+                    .set_nedo_solver(Some(NedoSettings {
+                        model: NedoModel::Compact,
+                        tri_ke: 30.0,
+                        tri_ka: 60.0,
+                        edge_ke: 0.00010,
+                        body_stiffness: 550.0,
+                        iterations: spec.max_iterations,
+                        ..Default::default()
+                    }))
+                    .map_err(cloth_err)?;
+            }
+            ClothSolver::Implicit => {
+                cloth
+                    .set_contact_settings(Some(ClothContactSettings {
+                        thickness: spec.thickness,
+                        activation_margin: spec.band,
+                        static_friction: spec.friction,
+                        kinetic_friction: spec.friction,
+                        self_collision: true,
+                        continuous_self_collision: true,
+                        rigid_surface_collision: true,
+                        continuous_rigid_collision: true,
+                        limits: CollisionLimits {
+                            candidate_pairs: 400_000_000,
+                            ccd_checks: 400_000_000,
+                            retained_contacts: 1 << 20,
+                        },
+                    }))
+                    .map_err(cloth_err)?;
+                cloth
+                    .set_implicit_solver(Some(ImplicitSettings {
+                        execution: if spec.workers >= 4 {
+                            ImplicitExecution::Parallel4
+                        } else {
+                            ImplicitExecution::Serial
+                        },
+                        max_iterations: spec.max_iterations,
+                        material: ShellMaterial {
+                            warp_stiffness: spec.warp_stiffness,
+                            weft_stiffness: spec.weft_stiffness,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }))
+                    .map_err(cloth_err)?;
+            }
+        }
         let cloth = world.add_cloth(cloth);
         let mut bodies = Vec::with_capacity(grippers.len());
         let mut pads = Vec::with_capacity(grippers.len());
@@ -779,6 +863,39 @@ mod tests {
 
     fn at(p: [f64; 3]) -> Isometry3<f64> {
         Isometry3::translation(p[0], p[1], p[2])
+    }
+
+    #[test]
+    fn released_nedo_sheet_rests_on_a_transverse_cylinder() {
+        let pose = Isometry3::from_parts(
+            Translation3::new(0., 0., 0.12),
+            UnitQuaternion::from_axis_angle(&Vector3::y_axis(), std::f64::consts::FRAC_PI_2),
+        );
+        let spec = ClothSpec {
+            solver: ClothSolver::NedoCompact,
+            max_iterations: 24,
+            origin: [0., 0., 0.23],
+            shape: ClothShape::Sheet {
+                size: [0.24, 0.24],
+                spacing: 0.025,
+            },
+            fixed_colliders: vec![FixedCollider {
+                name: "casting".into(),
+                pose,
+                geometry: botrail_model::Geometry::Cylinder {
+                    radius: 0.07,
+                    length: 0.3,
+                },
+            }],
+            ..Default::default()
+        };
+        let mut cell = ClothCell::new(&spec, None, &[]).unwrap();
+        for _ in 0..75 {
+            cell.step(0.008).unwrap();
+        }
+        let centre = cell.landmark_position("center").unwrap();
+        assert!((centre[2] - 0.19).abs() < 0.005, "{centre:?}");
+        assert!(cell.landmark_position("edge_n").unwrap()[2] < centre[2] - 0.02);
     }
 
     #[test]

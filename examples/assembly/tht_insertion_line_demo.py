@@ -139,7 +139,7 @@ def plan(order=ORDER, headers=HEADERS) -> list[list[Job]]:
 
 
 # ---------------------------------------------------------------------- build
-def equip(scene: bt.Scene, st: Station, cover: scenery.Cover) -> str:
+def equip(scene: bt.Scene, st: Station, cover: scenery.Cover, primary: str) -> str:
     """What a station has besides its robot: a sensor an arm that says its
     tray holds something, a touch panel and an emergency stop on the
     conveyor's cover, a signal tower on the portal that calls the operator —
@@ -161,7 +161,7 @@ def equip(scene: bt.Scene, st: Station, cover: scenery.Cover) -> str:
         scene.set_part(st.name(f"tray_stand/{arm}"), manufacturer=BUILT, model="tray stand", category="structure.stand")
     scene.set_part(st.name("bench"), manufacturer=BUILT, model="robot bench, 600 x 520 x 930", category="structure.stand")
     scene.define_signal(st.name("call"))
-    scenery.desk(scene, cover, st.key, st.y, maker=BUILT)
+    scenery.desk(scene, cover, st.key, st.y, primary, SPACING, maker=BUILT)
     # The stop lies on the cover beside the touch panel, its face up the slope's way.
     stop = bt.parts.operator_panel(scene, st.name("stop"), cover.at(0.130, st.y + 0.300, 0.016), yaw=math.pi / 2,
                                    tilt=math.pi / 2 - scenery.SLOPE, size=(0.10, 0.10), buttons=("estop",), catalog=ESTOP,
@@ -197,15 +197,15 @@ def build(order=ORDER, headers=HEADERS) -> Line:
     scene.set_part("conveyor", kind="device", manufacturer=BUILT, category="conveyor",
                    model=f"edge conveyor, {end - start:.1f} m, indexing {SPACING * 1e3:.0f} mm")
     cover = scenery.cover(scene, far + 0.028, start, end, maker=BUILT)
-    scenery.portal(scene, between, [st.y for st in stations], maker=BUILT)
+    scenery.portal(scene, between, [(st.y, kind) for st, kind in zip(stations, order)], maker=BUILT)
     scenery.operator(scene, last + SPACING)
     scenery.machine(scene, end + 0.20, middle)
     scenery.hall(scene, (-1.60, 2.40), (start - 0.60, end + 2.40))
 
-    for st in stations:
+    for st, kind in zip(stations, order):
         scene.set_joint_positions(rest, robot=st.robot)
         cell.build_station(scene, st)
-        line.estops.append(equip(scene, st, cover))
+        line.estops.append(equip(scene, st, cover, kind))
         scene.define_signal(st.name("done"))
 
     # -- the panels: one waiting up the line, one in front of every robot ------

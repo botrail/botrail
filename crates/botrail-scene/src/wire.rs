@@ -100,6 +100,12 @@ pub struct VisualMsg {
 pub struct LinkMsg {
     pub name: String,
     pub visuals: Vec<VisualMsg>,
+    /// The line of the bill this link belongs to when it is not the
+    /// robot's own: the tool or mounted arm it came into the robot with
+    /// (`arm/tool2`), a `tool` target of the `bom` message. Absent on the
+    /// machine's own links — what tells a gripper from the arm it is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -2863,8 +2869,10 @@ impl SceneDescriptionMsg {
                 let links = model
                     .links
                     .iter()
-                    .map(|link| LinkMsg {
+                    .zip(crate::part::link_tools(sr))
+                    .map(|(link, tool)| LinkMsg {
                         name: link.name.clone(),
+                        tool,
                         visuals: link
                             .visuals
                             .iter()

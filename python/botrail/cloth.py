@@ -110,6 +110,9 @@ def sheet(
     position: Optional[Sequence[float]] = None,
     yaw: float = 0.0,
     spacing: float = 0.02,
+    solver: str = "implicit",
+    fixed_colliders: Sequence[str] = (),
+    initial_clearance: float = 0.0,
     thickness: Optional[float] = None,
     band: Optional[float] = None,
     friction: Optional[float] = None,
@@ -121,6 +124,11 @@ def sheet(
 
     Landmarks, as it lies at ``yaw=0`` (north is ``+y``, east ``+x``):
     ``corner_nw/ne/sw/se``, ``edge_n/s/w/e``, ``center``.
+
+    ``solver="nedo_compact"`` uses the width-192 CPU checkpoint. Pass named
+    stationary box, cylinder or sphere obstacles in ``fixed_colliders`` to
+    collide with the same shapes and poses displayed in the cell. A positive
+    ``initial_clearance`` (metres) starts the sheet above its support.
     """
     cloth = _cloth(
         name,
@@ -138,6 +146,12 @@ def sheet(
             max_iterations=max_iterations,
         ),
     )
+    if initial_clearance:
+        cloth["initial_clearance"] = float(initial_clearance)
+    if solver != "implicit":
+        cloth["solver"] = solver
+    if fixed_colliders:
+        cloth["fixed_colliders"] = list(fixed_colliders)
     cloth["size"] = [float(size[0]), float(size[1])]
     return cloth
 

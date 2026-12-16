@@ -10,6 +10,7 @@ authors.workspace = true
 
 [dependencies]
 botrail-kin.workspace = true
+botrail-model.workspace = true
 botrail-scene.workspace = true
 nalgebra.workspace = true
 thiserror.workspace = true

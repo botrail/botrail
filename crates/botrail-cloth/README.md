@@ -1,6 +1,6 @@
 # botrail-cloth
 
-Cloth for botrail cells, simulated by [rapier-cloth](https://github.com/neka-nat/rapier-cloth)
+Cloth for botrail cells, simulated by [rapier-cloth](https://github.com/botrail/rapier-cloth)
 against a baked cycle.
 
 - `ClothCell` owns one cloth — a parametric T-shirt or a plain sheet — on a
@@ -44,8 +44,7 @@ cell.step(0.1)?;
 cell.release(0)?;
 ```
 
-Python reaches this through `bt.cloth` (`docs/guides/cloth.md`); the demo is
-`examples/cloth/tshirt_fold_demo.py`.
+Python reaches this through `bt.cloth` (`docs/guides/cloth.md`). The T-shirt example uses the implicit solver. `examples/cloth/part_cover_demo.py` uses NeDO Compact and adds fixed housing shapes from the scene to the cloth world.
 
 `rapier-cloth` is a git dependency pinned to a commit (root `Cargo.toml`)
 until its 0.3 is on crates.io: the garment, stitch and soft-release APIs are
@@ -53,7 +52,7 @@ newer than 0.2.0. To work on both side by side, point the dependency at a
 sibling checkout in an untracked `.cargo/config.toml`:
 
 ```toml
-[patch."https://github.com/neka-nat/rapier-cloth"]
+[patch."https://github.com/botrail/rapier-cloth"]
 rapier-cloth = { path = "../rapier-cloth" }
 ```
 

@@ -66,7 +66,7 @@ READY = [0.0, -1.9, 1.8, -1.5, -1.57, 0.0]
 ARMS = ("north", "south")  # at y = +SPAN and y = -SPAN
 
 
-def build_cell() -> bt.Scene:
+def build_cell(table_size=TABLE) -> bt.Scene:
     arm = rq.attach(rq.load_arm())
     quarter = math.sin(math.pi / 4)
     # Each arm faces the table: the north one looks along -y, the south +y.
@@ -82,7 +82,7 @@ def build_cell() -> bt.Scene:
         scene.add_cylinder(f"pedestal/{name}", 0.09, BASE_Z, (0.0, y, BASE_Z / 2),
                            color=(0.34, 0.36, 0.40))
         scene.set_obstacle_enabled(f"pedestal/{name}", False)
-    bt.parts.table(scene, "table", size=TABLE, position=(0.0, 0.0))
+    bt.parts.table(scene, "table", size=table_size, position=(0.0, 0.0))
     for name in ARMS:
         scene.define_signal(f"grip_{name}")
     return scene

@@ -20,6 +20,14 @@ test("the chip stays off what is already selected", () => {
   assert.equal(hoverMatchesSelection({ kind: "robot", name: "arm" }, { type: "tcp", robot: "panda" }), false);
   assert.equal(hoverMatchesSelection({ kind: "camera", name: "cam" }, { type: "camera", name: "cam" }), true);
   assert.equal(hoverMatchesSelection({ kind: "lidar", name: "l" }, { type: "line", kind: "tool", name: "arm/tool" }), false);
+  // A selected line of the bill is the selection wherever its body is hovered.
+  const gripper = { kind: "tool", name: "arm/tool" };
+  assert.equal(hoverMatchesSelection(gripper, { type: "line", kind: "tool", name: "arm/tool" }), true);
+  assert.equal(hoverMatchesSelection(gripper, { type: "line", kind: "tool", name: "arm/tool2" }), false);
+  // The gripper on the selected robot is another product than the card
+  // names: the chip still says which.
+  assert.equal(hoverMatchesSelection(gripper, { type: "tcp", robot: "arm" }), false);
+  assert.equal(hoverMatchesSelection(gripper, { type: "robot", robot: "arm" }), false);
 });
 
 test("the chip shows after the pointer rests, with no button down, off the selection", () => {

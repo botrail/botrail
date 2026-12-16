@@ -1,9 +1,11 @@
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, useRef } from "react";
 import type { ThreeEvent } from "@react-three/fiber";
 import * as THREE from "three";
 
+import type { HoverTarget } from "../hoverChip";
+import { linkTarget } from "../partIdentity";
 import { linkKey, playbackRig } from "../playbackRig";
-import type { GeometryMsg, LinkMsg, MaterialMsg, PoseMsg, VisualMsg } from "../protocol";
+import type { GeometryMsg, LinkMsg, MaterialMsg, PoseMsg, RobotDescMsg, VisualMsg } from "../protocol";
 import {
   collidingLinkNames,
   useStudioStore,
@@ -34,6 +36,17 @@ export function SceneView() {
   );
 }
 
+/** What the pointer is on when it is on `object`, a mesh of this robot:
+ * the tool line the link came with (`arm/tool2` — the gripper, not the
+ * arm it hangs off), else the robot. */
+function hoverTargetAt(desc: RobotDescMsg, object: THREE.Object3D): HoverTarget {
+  let link: LinkMsg | undefined;
+  for (let o: THREE.Object3D | null = object; o && !link; o = o.parent) {
+    if (typeof o.userData.link === "number") link = desc.links[o.userData.link];
+  }
+  return linkTarget(useStudioStore.getState().bomIndex, desc.name, link);
+}
+
 function LinkVisualRobot({ robot }: { robot: RobotUiState }) {
   const name = robot.desc.name;
   const overridePoses = useStudioStore(
@@ -50,6 +63,10 @@ function LinkVisualRobot({ robot }: { robot: RobotUiState }) {
   // Robots the playback doesn't drive stay live (their colors are valid).
   const poses = overridePoses ?? robot.linkPoses;
   const playback = overridePoses !== null;
+  // What this robot last put under the hover chip. Over and out alternate
+  // mesh by mesh, so the leave takes back exactly what the enter named —
+  // whatever the bill says by then.
+  const hovered = useRef<HoverTarget | null>(null);
 
   // The click handler makes the robot opaque to picking: without it, R3F
   // ignores handler-less meshes and a click on the arm would select
@@ -68,11 +85,15 @@ function LinkVisualRobot({ robot }: { robot: RobotUiState }) {
       onPointerOver={(e) => {
         e.stopPropagation();
         cursorEnter();
-        hoverEnter("robot", name);
+        const target = hoverTargetAt(robot.desc, e.object);
+        hovered.current = target;
+        hoverEnter(target.kind, target.name);
       }}
       onPointerOut={() => {
         cursorLeave();
-        hoverLeave("robot", name);
+        const target = hovered.current ?? { kind: "robot", name };
+        hovered.current = null;
+        hoverLeave(target.kind, target.name);
       }}
     >
       {robot.desc.links.map((link, i) => (
@@ -130,8 +151,12 @@ function LinkGroup({
     [robot, index, link.name],
   );
 
+  // Which link a hit mesh belongs to: the hover reads it back up the tree.
+  const userData = useMemo(() => ({ link: index }), [index]);
+
   return (
-    <group ref={register} position={position} quaternion={quaternion} onPointerDown={onPointerDown}>
+    <group ref={register} position={position} quaternion={quaternion} userData={userData}
+      onPointerDown={onPointerDown}>
       {link.visuals.map((visual, j) => (
         // Three shades, most specific first: the collision highlight is
         // the message and always wins; then the color the robot file

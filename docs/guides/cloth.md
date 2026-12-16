@@ -29,7 +29,7 @@ up.
 | Does the taught fold leave the garment folded: footprint, which edge lies where, what overlaps what? | high — this is what the shell and its contact are for |
 | Does a flap stretch, snag or get dragged by the way it is carried? | high for the geometry of the carry; the cloth's stiffness is one fabric's |
 | Does the hand really hold the cloth: slip, pinch force, a missed grasp? | not modeled — a grasp is ideal: the vertices near the tool point are taken |
-| Does the cloth hang off the table's edge, or catch on a fixture? | not modeled — the support is a level plane, and only a gripper's pad pushes cloth |
+| Does the cloth hang off the table's edge, or catch on a fixture? | the support is a level plane; a sheet can also contact named fixed solids and gripper pads |
 | Is the robot loaded by the cloth? | not modeled — the coupling is one way |
 
 ## Put a cloth in the cell
@@ -73,6 +73,24 @@ cloth's simulation, and the timeline that comes back carries its track.
 cycle that is already baked, `bt.cloth.animate(scene, timeline, cloth,
 grippers)` runs one pass and returns the timeline with the track, leaving the
 cell as it was.
+
+## Cover a fixed workpiece
+
+In `examples/cloth/part_cover_demo.py`, two UR5e arms start with a protective sheet held at opposite hems,
+carry it over a gearbox and release it. The housing in the cell supplies the
+collision geometry. Run the example to write a USD animation and open its
+robot and cloth tracks together in Studio.
+
+```sh
+python examples/cloth/part_cover_demo.py part-cover.usdc --studio
+```
+
+Use `bt.cloth.sheet(..., solver="nedo_compact", fixed_colliders=[...])` to
+select the Compact CPU solver and name the workpiece solids. This example
+starts with `initial_clearance` above the table and uses a cloth step of 1/240 s. The solver supports sheets here. A fixed contact
+shape can be a box, sphere or cylinder. Cylinders use 48 facets around the
+authored axis. The largest radial difference on the 102 mm flange is 0.22 mm.
+The example checks both grasps, robot clearance, peak edge extension, contact with the crown after release, the skirt on each side and the final 0.25 seconds of motion.
 
 ## Grippers
 
@@ -168,9 +186,7 @@ cell bakes the same cloth. Debug builds keep the cloth solver optimized, so a
 
 ## Limits
 
-- The support is a level plane at the height the cloth was laid on: cloth does
-  not fall off a table's edge, and obstacles of the scene do not collide with
-  it. Robots pass through cloth except for a gripper's `pad`.
+- The support extends beyond the visible table. A sheet can contact selected stationary solids. Robot contact uses the gripper pads.
 - Grasps are ideal. There is no pinch force, no slip and no force on the robot.
 - One fabric: a plain cotton jersey's weight, thickness and stiffness, with
   `thickness`, `density` and `friction` to adjust. Cloths do not collide with

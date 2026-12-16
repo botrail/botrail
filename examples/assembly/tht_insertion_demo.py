@@ -57,6 +57,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import _sbc_board as board
+import _tht_appearance as look
 import botrail as bt
 
 A = bt.assembly
@@ -169,10 +170,11 @@ def panel_box(y: float = 0.0) -> tuple:
 
 
 def connector(scene: bt.Scene, name: str, kind: str, middle) -> str:
-    """A connector as one box, its middle at `middle`, lying the way the panel does."""
+    """One grippable body, with its shell or pin strip in the same local frame."""
     color, metalness, roughness = LOOK[kind]
     scene.add_box(name, board.m(*board.CONNECTORS[kind].size), middle, quaternion=QUARTER, color=color)
     scene.set_obstacle_material(name, metalness=metalness, roughness=roughness)
+    look.apply(scene, name, look.connector, kind, offset=(0, 0, -board.m(board.CONNECTORS[kind].height) / 2))
     return name
 
 
@@ -183,12 +185,14 @@ def panel(scene: bt.Scene, name: str, y: float = 0.0, boards: str = "boards") ->
     Returns every name, the panel's first."""
     size, middle = panel_box(y)
     names = [scene.add_box(name, size, middle, color=WEB)]
+    look.apply(scene, name, look.carrier, quarter=True, offset=(size[0] / 2, -size[1] / 2, 0))
     bx, by = board.m(*board.BOARD)
     for column, row in board.boards():
         ox, oy = board.board_origin(column, row)
         at = on_panel((ox + board.BOARD[0] / 2, oy + board.BOARD[1] / 2, 0.0), y)
         names.append(scene.add_box(f"{boards}/{column}{row}", (by, bx, 0.0004), at, color=GREEN))
         scene.set_obstacle_enabled(names[-1], False)
+        look.apply(scene, names[-1], look.pcb, quarter=True, offset=(by / 2, -bx / 2, 0))
     return names
 
 
@@ -321,6 +325,7 @@ def build_station(scene: bt.Scene, st: Station) -> None:
             st.trays[arm][kind] = st.name(f"tray/{arm}_{kind}")
             scene.add_box(st.trays[arm][kind], (across, along, plate), (edge - across / 2, y, TRAY_Z - plate / 2),
                           color=TRAYS.get(kind, TRAY))
+            look.apply(scene, st.trays[arm][kind], look.tray, kind, quarter=True)
             edge, widest = edge - across - TRAY_GAP, max(widest, along)
         if middles:
             depth = TRAY_FRONT - edge - TRAY_GAP + 0.020

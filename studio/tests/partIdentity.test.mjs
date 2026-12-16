@@ -7,6 +7,7 @@ import {
   identityOf,
   identityText,
   indexBom,
+  linkTarget,
   partLabel,
   partTitle,
   robotStack,
@@ -151,4 +152,19 @@ test("a robot's stack: its tools and the controller it needs, nothing of another
   assert.equal(robotStack(index, "nobody").controller, null);
   assert.equal(hasTarget(LINES, "tool", "arm/tool"), true);
   assert.equal(hasTarget(LINES, "tool", "arm/tool2"), false);
+});
+
+test("a link is the tool it came with when the bill has that line, else the robot", () => {
+  // The gripper on the arm's flange is its own product, not the arm.
+  const jaw = linkTarget(index, "arm", { tool: "arm/tool" });
+  assert.deepEqual(jaw, { kind: "tool", name: "arm/tool" });
+  assert.equal(identityOf(index, jaw.kind, jaw.name)?.line.model, "2F-85");
+  // The arm's own links name no line: they are the robot.
+  assert.deepEqual(linkTarget(index, "arm", { tool: null }), { kind: "robot", name: "arm" });
+  assert.deepEqual(linkTarget(index, "arm", {}), { kind: "robot", name: "arm" });
+  // No link found under the pointer still reads as the robot.
+  assert.deepEqual(linkTarget(index, "arm", undefined), { kind: "robot", name: "arm" });
+  // A line the bill does not carry (a machine's mechanism is no article
+  // of its own, and neither is what is welded to it) is not invented.
+  assert.deepEqual(linkTarget(index, "vf2", { tool: "vf2/tool" }), { kind: "robot", name: "vf2" });
 });

@@ -172,3 +172,21 @@ def test_cloth_declarations_are_checked(scene: bt.Scene) -> None:
     assert bt.cloth.animate(scene, tl, far, [padded]).cloth("far").failure is None
     with pytest.raises(ValueError, match="pad"):
         bt.cloth.animate(scene, tl, far, [bt.cloth.gripper("grip", pad=(0.04, 0.0, 0.04))])
+
+
+def test_fixed_cloth_colliders_resolve_in_the_scene(scene: bt.Scene) -> None:
+    scene.add_box("casting", (0.10, 0.10, 0.07), (0.70, 0.0, 0.08))
+    sheet = bt.cloth.sheet("cover", (0.2, 0.2), position=(0.0, 0.0, 0.4),
+                           solver="nedo_compact", fixed_colliders=["casting"])
+    bt.cloth.add(scene, sheet, step=0.0125)
+    lifted = bt.cloth.landmarks(scene, dict(sheet, initial_clearance=0.15), frames=False)
+    flat = bt.cloth.landmarks(scene, sheet, frames=False)
+    assert lifted["center"][2] - flat["center"][2] == pytest.approx(0.15)
+    with pytest.raises(ValueError, match="initial_clearance"):
+        bt.cloth.add(scene, dict(sheet, initial_clearance=-0.20))
+    with pytest.raises(ValueError, match="unknown cloth collider missing"):
+        bt.cloth.add(scene, dict(sheet, fixed_colliders=["missing"]))
+    with pytest.raises(ValueError, match="duplicate cloth collider"):
+        bt.cloth.add(scene, dict(sheet, fixed_colliders=["casting", "casting"]))
+    with pytest.raises(ValueError, match="unknown cloth solver"):
+        bt.cloth.add(scene, dict(sheet, solver="missing"))

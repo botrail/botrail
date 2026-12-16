@@ -302,6 +302,19 @@ pub fn animate(
     timeline: &SequenceTimeline,
     pass: &ClothPass,
 ) -> Result<ClothTrack, ClothCellError> {
+    for collider in &pass.spec.fixed_colliders {
+        if let Some(track) = timeline.objects.iter().find(|t| t.name == collider.name) {
+            if track.spans.iter().any(|span| {
+                !matches!(span,
+                botrail_scene::rollout::TrackSpan::Hold { pose, .. } if pose == &collider.pose)
+            }) {
+                return Err(ClothCellError::Pass(format!(
+                    "cloth collider {} moves during this cycle",
+                    collider.name
+                )));
+            }
+        }
+    }
     let robots = scene.robots();
     if timeline.robots.len() != robots.len() {
         return Err(ClothCellError::Pass(format!(
