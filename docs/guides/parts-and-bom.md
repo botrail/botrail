@@ -45,6 +45,79 @@ both be `belt`), so when a name resolves to several things `set_part` asks for
 `"group"`). Re-pinning a target replaces its part; removing the resident
 removes the pin.
 
+One article is one line. Where the thing that moves and its body are the
+same purchase — a conveyor and its frame, a cylinder and its barrel — the
+part goes on the *device*, and the boxes under its name are that line's
+body, not a second line.
+
+## Items: what is bought but has no body
+
+The bolts and nuts a bracket takes, a fitting, a speed controller, a part
+inside an assembly that came in from CAD as one picture
+([STEP import](step-import.md) leaves these by itself) — all of it is
+ordered, and none of it needs a box in the scene. That is an **item**: a
+line of the bill under a name of its own, with nothing standing for it.
+
+```python
+scene.set_part("guard/hardware/bolts", kind="item", parent="guard",
+               manufacturer="MISUMI", model="CBM6-12", qty=48, mass_kg=0.006)
+scene.set_part("pneumatics/manifold", kind="item", manufacturer="SMC", model="SS5Y5-20-08")
+```
+
+The name places it: an item belongs to the unit its name starts with, which
+is what [the bill by unit](#the-bill-by-unit) reads. `parent=` names the
+resident or group it belongs to — an ancestor of its name — and ties its
+life to it: when the guard leaves the scene, so do its bolts. Without a
+parent an item stands by itself until `remove_part`, so a unit of nothing
+but items (`pneumatics/…`) needs nothing in the scene at all. A name that
+already stands for a resident or a group is refused — pin the part to what
+is there. Once added, an item is re-pinned like anything else
+(`scene.set_part("guard/hardware/bolts", model=…)` keeps its parent).
+
+An item you can order by its axes comes from a pack, as a body does:
+[`bt.parts.item`][botrail.parts.item] reads an `item` spec pack — a valve
+series, a speed controller series — composes the model number from what
+is chosen and refuses a combination the maker does not sell. It is how
+[a cylinder](pneumatics.md) counts the speed controllers and the valve it
+takes.
+
+```python
+bt.parts.item(scene, "pneumatics/valves", catalog="smc/sy/body-ported", qty=4,
+              actuation="double", port="C6")          # SY3220-5LZ-C6 x4
+```
+
+## Made parts: a plate has no part number
+
+A base plate, an adapter, a bracket: what a cell's builder *makes* is not
+looked up, it is specified — by what it is made of, how thick it is, how
+big, and where its holes are. [`bt.parts.fabricate`][botrail.parts.fabricate]
+identifies an obstacle or a group that way, and
+[`bt.parts.plate`][botrail.parts.plate] places the box and identifies it in
+one call:
+
+```python
+bt.parts.plate(scene, "base/adapter", (0.19, 0.19, 0.012), (0, 0, 0.766), material="A5052")
+bt.parts.fabricate(scene, "base/top", material="A5052", finish="anodised")   # a box that is already there
+bt.parts.fabricate(scene, "camera/bracket", material="SS400")                # a weldment: a group
+```
+
+A box is measured where it stands: the row carries `material`,
+`thickness_mm` (its smallest side), `length_mm`, `width_mm` and — for a
+material botrail has a density for ([`MATERIALS`][botrail.parts.MATERIALS]:
+A5052, A6061, SS400, S45C, SUS304), or with `density=` — its `mass_kg`. The
+category is `fabricated.plate`, or `fabricated` for a group, which is named
+and made of something but not measured. The `model` is the drawing number
+you give it; left out, it is what the part is called and cut from
+(`adapter (A5052 t12 190x190)`), so the same plate in four cells of a line
+is one line with a count, and two plates that merely share a blank are two.
+`plate` records its call, so [`rebuild`](standard-parts.md#building-a-unit-again)
+makes it again at another thickness.
+
+The holes are not typed in. They follow from what is bolted to the part —
+[joints the cell is built with](assembly.md#joints-the-cell-is-built-with) —
+and come out as the part's hole table and on the fabrication sheet. botrail
+does not draw the part: no views, no tolerances, no surface finish.
+
 ## Generated structures come identified
 
 The [standard parts](standard-parts.md) — `bt.parts.fence`, `table`,
@@ -53,6 +126,14 @@ build: a fence is one line for the panels (its quantity the panel count),
 one for the posts, one for the door; a conveyor's identity sits on the
 device, its body being geometry. Give them `model=` / `manufacturer=` /
 attributes and the BOM line is complete the moment the thing exists.
+
+A generator can also leave *how it was called* on the unit's part —
+`scene.part("base")["generator"]` is `{"name": "frame_unit", "args": {…}}` —
+and the record rides the project file. It is not identity (no table shows
+it, and re-pinning the part leaves it), it is what building the unit again
+needs: [`bt.parts.rebuild(scene, "base", size=…)`](standard-parts.md#building-a-unit-again)
+takes the unit down and calls the same generator with that one argument
+changed, also in a cell that was opened from a `.botrail` file.
 
 ## Catalog robots need no authoring
 
@@ -135,6 +216,31 @@ merged with their lengths added (as are ducts of one model, and anything
 else bought by the metre under `cable.*`), and a line per clamp article. A vehicle carries its controller on board, and a gripper
 or a hand loaded on its own is driven by someone else's cabinet — neither
 gets a line.
+
+### The bill by unit
+
+The flat bill is the purchasing sheet: one row per product, whatever it is
+bolted to. `scene.bom(group_by="unit")` lays the same lines out by what they
+build — every line under the **unit** its name starts with, identical
+products merged within a unit only:
+
+```text
+| # | unit  | category                 | model           | qty | names                        |
+|---|-------|--------------------------|-----------------|-----|------------------------------|
+| 1 | arm   | manipulator              | UR5e            | 1   | arm                          |
+| 2 | arm   | tool                     | RG6             | 1   | arm/tool                     |
+| 3 | arm   | robot_controller         | CB5             | 1   | arm/controller               |
+| 4 | base  | structure.frame.profile  | HFSB6-6060-620  | 4   | base/profiles/6060/…         |
+| 5 | base  | structure.frame.hardware | HBLFSN6-SET     | 16  | base/hardware/brackets/set   |
+| 6 | guard | structure.frame.hardware | HBLFSN6-SET     | 6   | guard/hardware/brackets/set  |
+```
+
+A unit is the first segment of a name (`depth=2` takes two — a cell of a
+[line](../reference/api/line.md), then the unit inside it), so a robot is a unit with its
+tools and its controller under it, a device with the sensors named after
+it, a generated frame with its profiles and hardware. Each row carries
+`unit`, the tables lead with that column, and the totals are those of the
+flat bill — the same things, counted once.
 
 The [`Bom`][botrail.Bom] renders as CSV, Markdown or JSON (`to_csv()`,
 `to_markdown()`, `to_json()`, `save(path)`; `scene.export_bom(path)` picks the

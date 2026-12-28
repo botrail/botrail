@@ -210,6 +210,17 @@ export function robotStack(
   return { tools, controller };
 }
 
+/** The items of the bill — articles with no body in the scene
+ * (`guard/hardware/bolts`) — by name, for the tree to list where their
+ * names put them. */
+export function itemNames(index: BomIndex): string[] {
+  const names: string[] = [];
+  for (const { target } of index.values()) {
+    if (target.kind === "item") names.push(target.name);
+  }
+  return names;
+}
+
 /** Whether a line still names `kind:name` — for a selection of a derived
  * line to be dropped when the bill no longer has it. */
 export function hasTarget(lines: BomLineMsg[], kind: PartTargetKind, name: string): boolean {

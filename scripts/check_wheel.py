@@ -1,6 +1,7 @@
 """Checks that a built wheel ships what `pip install botrail` relies on
 besides the extension: the studio bundle (`botrail/_studio`, the output of
-scripts/build_studio.sh) and the shape library (`botrail/_shapes/*.usda`).
+scripts/build_studio.sh), the shape library (`botrail/_shapes/*.usda`) and
+the STEP reader `bt.cad` runs by its path (`botrail/_step_reader.py`).
 
 maturin walks the python package with `.gitignore` applied, so a file an
 ignore rule matches is left out of the wheel without a word — the built
@@ -47,6 +48,8 @@ except FileNotFoundError as error:
 missing = [name for name in bt.parts.SHAPES if not bt.parts.shape_path(name).is_file()]
 if missing:
     sys.exit(f"shape library incomplete in the wheel: missing {', '.join(missing)}")
+if not bt.cad._READER.is_file():
+    sys.exit(f"the STEP reader is missing from the wheel: {bt.cad._READER.name}")
 assets = [path for path in studio.rglob("*") if path.is_file()]
 print(f"botrail {bt.__version__}: studio ({len(assets)} files), {len(bt.parts.SHAPES)} shapes")
 """

@@ -47,9 +47,9 @@ generated from their dimensions like everything else here.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Mapping, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence, Union
 
 if TYPE_CHECKING:
     from ._spec import CatalogRef
@@ -118,6 +118,106 @@ class Built:
             scene.remove_obstacle(name)
         for name in self.frames:
             scene.remove_frame(name)
+
+
+def _under(name: str, group: str) -> bool:
+    """Whether `name` sits under `group` in the name tree: `guard/panels/back`
+    is under `guard`, `guardrail` is not."""
+    return name.startswith(group + "/")
+
+
+def remove(scene, name: str) -> None:
+    """Takes a unit out of the scene by its name: every obstacle, frame,
+    sensor and device called `name` or sitting under `name/`. The parts
+    pinned to them go with them, and so do the items that belong to the
+    unit — what a `Built` does for the generator that still holds one,
+    done for a unit that came back from a project file."""
+    mine = lambda other: other == name or _under(other, name)  # noqa: E731
+    for sensor in [n for n in scene.sensor_names if mine(n)]:
+        scene.remove_sensor(sensor)
+    for device in [n for n in scene.device_names if mine(n)]:
+        scene.remove_device(device)
+    for frame in [n for n in scene.frames if mine(n)]:
+        scene.remove_frame(frame)
+    for obstacle in [n for n in scene.obstacle_names if mine(n)]:
+        scene.remove_obstacle(obstacle)
+
+
+def _record(name: str, args: dict) -> Optional[tuple[str, dict]]:
+    """A generator's call as `set_part(generator=...)` takes it — its name
+    and its arguments as plain JSON — or `None` when an argument is not
+    something JSON holds: a generator never fails over its own record."""
+    import json
+
+    def plain(value):
+        if isinstance(value, Path):
+            return str(value)
+        raise TypeError(type(value).__name__)
+
+    try:
+        return name, json.loads(json.dumps(args, default=plain, allow_nan=False))
+    except (TypeError, ValueError):
+        return None
+
+
+def _tupled(value):
+    """JSON back as the generators were called: a list was a tuple."""
+    if isinstance(value, list):
+        return tuple(_tupled(v) for v in value)
+    if isinstance(value, dict):
+        return {key: _tupled(v) for key, v in value.items()}
+    return value
+
+
+def _pack_arg(spec) -> Union[None, str, list]:
+    """How a rebuild finds the pack a unit was built from: by the revision
+    it came from the catalog at, or — a local build — by its directory."""
+    if spec is None:
+        return None
+    if spec.revision is not None:
+        return [spec.id, spec.revision]
+    return str(spec.directory)
+
+
+def rebuild(scene, name: str, **changes) -> Built:
+    """Builds a generated unit again with some of its arguments changed:
+
+        bt.parts.frame_unit(scene, "base", (0.8, 0.6, 0.72), catalog="misumi/hfs/6-series")
+        ...
+        bt.parts.rebuild(scene, "base", size=(0.9, 0.6, 0.72))
+
+    A generator that records itself leaves its name and its arguments on
+    the unit's part (`scene.part(name)["generator"]`), and the record
+    travels with the project file — so a cell opened again still knows its
+    base is a `frame_unit` of this size, not a list of boxes. `rebuild`
+    reads the record, takes everything under `name` out (`remove`), and
+    calls the same generator with `changes` laid over the recorded
+    arguments: the geometry, the cut list and the bill follow.
+
+    What was done to the unit after it was generated — a member moved, a
+    part re-pinned, a door hooked to an axis — is the generator's output
+    again; apply it afterwards, by name, as after a USD import. A change
+    the generator refuses leaves the unit as it was recorded. Recorded so
+    far: `frame_unit` and `FrameUnit`, `plate`, `cylinder` (a `stopper`
+    is one), `linear_guide` and `actuator`."""
+    entry = next((p for p in scene.parts() if p["target"] == name and p["generator"] is not None), None)
+    if entry is None:
+        raise ValueError(
+            f"rebuild: `{name}` carries no generator record — it was not built by a generator "
+            "that records itself, or its part has been removed"
+        )
+    record = entry["generator"]
+    generator = _REBUILD.get(record["name"])
+    if generator is None:
+        raise ValueError(f"rebuild: `{name}` was built by {record['name']!r}, which this botrail does not rebuild")
+    recorded = _tupled(record["args"])
+    remove(scene, name)
+    try:
+        return generator(scene, name, **{**recorded, **changes})
+    except Exception:
+        remove(scene, name)
+        generator(scene, name, **recorded)
+        raise
 
 
 def _yaw_quat(yaw: float) -> tuple[float, float, float, float]:
@@ -225,6 +325,33 @@ def _axis_quat(nx: float, ny: float) -> tuple[float, float, float, float]:
     """Turns +Z (a cylinder's axis) onto the horizontal direction (nx, ny)."""
     half = math.sqrt(0.5)
     return (-ny * half, nx * half, 0.0, half)
+
+
+def _basis_quat(x: Point3, z: Point3) -> tuple[float, float, float, float]:
+    """The rotation that takes +X onto `x` and +Z onto `z` (unit vectors,
+    square to each other) — a box laid along one direction, facing another."""
+    y = (z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0])
+    m = ((x[0], y[0], z[0]), (x[1], y[1], z[1]), (x[2], y[2], z[2]))
+    trace = m[0][0] + m[1][1] + m[2][2]
+    if trace > 0:
+        k = math.sqrt(trace + 1.0) * 2
+        return ((m[2][1] - m[1][2]) / k, (m[0][2] - m[2][0]) / k, (m[1][0] - m[0][1]) / k, k / 4)
+    if m[0][0] > m[1][1] and m[0][0] > m[2][2]:
+        k = math.sqrt(1.0 + m[0][0] - m[1][1] - m[2][2]) * 2
+        return (k / 4, (m[0][1] + m[1][0]) / k, (m[0][2] + m[2][0]) / k, (m[2][1] - m[1][2]) / k)
+    if m[1][1] > m[2][2]:
+        k = math.sqrt(1.0 + m[1][1] - m[0][0] - m[2][2]) * 2
+        return ((m[0][1] + m[1][0]) / k, k / 4, (m[1][2] + m[2][1]) / k, (m[0][2] - m[2][0]) / k)
+    k = math.sqrt(1.0 + m[2][2] - m[0][0] - m[1][1]) * 2
+    return ((m[0][2] + m[2][0]) / k, (m[1][2] + m[2][1]) / k, k / 4, (m[1][0] - m[0][1]) / k)
+
+
+def _unit(v, what: str) -> Point3:
+    x, y, z = (float(c) for c in v)
+    norm = math.sqrt(x * x + y * y + z * z)
+    if norm <= 0:
+        raise ValueError(f"{what} must not be zero")
+    return (x / norm, y / norm, z / norm)
 
 
 def _pitch_quat(angle: float) -> tuple[float, float, float, float]:
@@ -1109,6 +1236,9 @@ _CLEAR_OPACITY = 0.16
 _CLEAR_SHEETS: tuple[str, ...] = ("PC", "acrylic", "PET")
 _ANODIZED: _Finish = (0.8, 0.45)
 FRAME_TEMPLATES: tuple[str, ...] = ("table", "enclosure")
+PANEL_MOUNTS: tuple[str, ...] = ("slot", "bracket")
+_TAPS: tuple[str, ...] = ("frm", "to", "both")
+_BEAM_ENDS: tuple[str, ...] = ("supported", "fixed")
 FACES: tuple[str, ...] = ("front", "back", "left", "right", "top")
 _CAP_THICKNESS = 0.003
 _PANEL_INSERT = 0.006  # how far a panel runs into the slot of each member around it
@@ -1165,13 +1295,15 @@ class Member:
     axis. `wide` is the axis across the member that the section's `d` side
     runs along, which only matters for a rectangular profile: left out, a
     vertical member turns it along x and a horizontal member stands on
-    edge (along z)."""
+    edge (along z). `tap` is the end machined with a thread — `frm`, `to`
+    or `both` — which the pack writes into the part number."""
 
     tag: str
     role: str
     frm: Point3
     to: Point3
     wide: Optional[int] = None
+    tap: Optional[str] = None
 
     @property
     def axis(self) -> int:
@@ -1239,8 +1371,10 @@ class FramePlan:
     joined with a bracket, the member ends that take a cap, the members that
     stand on a foot, the board on top (size, centre) if there is one, and an
     enclosure's panels (tag, size, centre) and door leaf (size, centre, the
-    face it closes). Pure data — `frame_unit_plan` makes it, `frame_unit`
-    builds it, tests read it without a scene."""
+    face it closes); `bays` names the four members around each panel (low
+    and high along the face's first axis, then along its second) — the
+    corners a bolted panel is held at. Pure data — `frame_unit_plan` makes
+    it, `frame_unit` builds it, tests read it without a scene."""
 
     members: tuple[Member, ...]
     joints: tuple[tuple[str, str], ...]
@@ -1249,6 +1383,7 @@ class FramePlan:
     board: Optional[tuple[Point3, Point3]] = None
     panels: tuple[tuple[str, Point3, Point3], ...] = ()
     door: Optional[tuple[Point3, Point3, str]] = None
+    bays: Mapping[str, tuple[str, str, str, str]] = field(default_factory=dict)
 
     def lengths(self) -> dict[float, int]:
         """How many members there are of each length (metres, to 0.1 mm)."""
@@ -1276,6 +1411,10 @@ def frame_unit_plan(
     openings: Optional[dict] = None,
     door: Optional[str] = None,
     panel: float = 0.005,
+    panel_mount: str = "slot",
+    panel_clearance: float = 0.001,
+    panel_seat: Optional[float] = None,
+    panel_step: float = 0.0,
 ) -> FramePlan:
     """The members a template is cut into — arithmetic only, no scene.
 
@@ -1314,7 +1453,15 @@ def frame_unit_plan(
     members around it, and the bays left beside, below and above the
     opening take panels. `door` names a side face whose opening gets a
     leaf: a sheet lapping half a member over every edge, standing just
-    proud of the face so it can slide over the panels beside it."""
+    proud of the face so it can slide over the panels beside it.
+
+    `panel_mount="bracket"` bolts the sheets to the brackets in the corners
+    of their bays instead — the way a frame joined with brackets takes its
+    panels (MISUMI's panel design rule): a sheet is `panel_clearance`
+    (1 mm) short of its bay on every side, cut down to the `panel_step`
+    grid its maker sells it on, and stands outside the brackets — its
+    inner face `panel_seat` (half a bracket's width) off the members'
+    centre line, or, left out, flush with the face of the frame."""
     if template not in FRAME_TEMPLATES:
         raise ValueError(
             f"frame_unit: template must be one of {'/'.join(FRAME_TEMPLATES)}, not {template!r}"
@@ -1328,6 +1475,8 @@ def frame_unit_plan(
             raise ValueError("frame_unit: an enclosure takes a top panel, not a board — leave top out")
         if panel <= 0:
             raise ValueError("frame_unit: panel is a sheet's thickness in metres")
+        if panel_mount not in PANEL_MOUNTS:
+            raise ValueError(f"frame_unit: panel_mount is one of {'/'.join(PANEL_MOUNTS)}, not {panel_mount!r}")
     w, d, h = (float(v) for v in size)
     leg_w, leg_d = _section(section if legs is None else legs)
     rail_w, rail_d = _section(section if rails is None else rails)
@@ -1411,8 +1560,11 @@ def frame_unit_plan(
             return (rail_w, rail_d)
         return _section(section)
 
-    sheets, leaf = _clad(members, joints, section_of, role, panels, openings or {}, door, panel)
-    return FramePlan(tuple(members), tuple(joints), caps, feet, None, sheets, leaf)
+    sheets, leaf, bays = _clad(
+        members, joints, section_of, role, panels, openings or {}, door, panel,
+        mount=panel_mount, clearance=panel_clearance, seat=panel_seat, step=panel_step,
+    )
+    return FramePlan(tuple(members), tuple(joints), caps, feet, None, sheets, leaf, bays)
 
 
 # A face of the box: the axis it looks along and which way is out, its two
@@ -1436,10 +1588,20 @@ def _clad(
     openings: dict,
     door: Optional[str],
     thickness: float,
-) -> tuple[tuple[tuple[str, Point3, Point3], ...], Optional[tuple[Point3, Point3, str]]]:
+    *,
+    mount: str = "slot",
+    clearance: float = 0.001,
+    seat: Optional[float] = None,
+    step: float = 0.0,
+) -> tuple[
+    tuple[tuple[str, Point3, Point3], ...], Optional[tuple[Point3, Point3, str]], dict[str, tuple[str, str, str, str]],
+]:
     """An enclosure's cladding on a box frame: frames each opening with
     mid-members (appended to `members` / `joints`) and returns the panels
-    for the bays and the door leaf."""
+    for the bays, the door leaf and the four members around each panel.
+    A `slot` panel runs into the slots of the members around it, on their
+    centre line; a `bracket` one is a clearance short of its bay and sits
+    outside the brackets that hold it."""
     faces = FACES if panels is None else tuple(panels)
     for face in (*faces, *openings):
         if face not in FACES:
@@ -1458,6 +1620,7 @@ def _clad(
         return member.size(section_of(member))[axis]
 
     sheets: list[tuple[str, Point3, Point3]] = []
+    framed: dict[str, tuple[str, str, str, str]] = {}
     leaf: Optional[tuple[Point3, Point3, str]] = None
     for face in FACES:
         n, out, u, v, (ulo, uhi, vlo, vhi) = _FACE[face]
@@ -1470,7 +1633,7 @@ def _clad(
             p[n], p[u], p[v] = pn, pu, pv
             return (p[0], p[1], p[2])
 
-        bays = [((a0, a1), (b0, b1))]
+        bays = [((a0, a1), (b0, b1), (ulo, uhi, vlo, vhi))]
         hole = openings.get(face)
         if hole is not None:
             try:
@@ -1505,23 +1668,23 @@ def _clad(
                 members.append(Member(tag, role, at(lo_u - post / 2, b0), at(lo_u - post / 2, b1)))
                 joints += [(tag, vlo), (tag, vhi)]
                 sides["lo_u"] = tag
-                bays.append(((a0, lo_u - post), (b0, b1)))
+                bays.append(((a0, lo_u - post), (b0, b1), (ulo, tag, vlo, vhi)))
             if u1 is not None:
                 tag = f"{face}_post1"
                 members.append(Member(tag, role, at(hi_u + post / 2, b0), at(hi_u + post / 2, b1)))
                 joints += [(tag, vlo), (tag, vhi)]
                 sides["hi_u"] = tag
-                bays.append(((hi_u + post, a1), (b0, b1)))
+                bays.append(((hi_u + post, a1), (b0, b1), (tag, uhi, vlo, vhi)))
             if v0 is not None:
                 tag = f"{face}_rail0"
                 members.append(Member(tag, role, at(lo_u, lo_v - rail / 2), at(hi_u, lo_v - rail / 2)))
                 joints += [(tag, sides["lo_u"]), (tag, sides["hi_u"])]
-                bays.append(((lo_u, hi_u), (b0, lo_v - rail)))
+                bays.append(((lo_u, hi_u), (b0, lo_v - rail), (sides["lo_u"], sides["hi_u"], vlo, tag)))
             if v1 is not None:
                 tag = f"{face}_rail1"
                 members.append(Member(tag, role, at(lo_u, hi_v + rail / 2), at(hi_u, hi_v + rail / 2)))
                 joints += [(tag, sides["lo_u"]), (tag, sides["hi_u"])]
-                bays.append(((lo_u, hi_u), (hi_v + rail, b1)))
+                bays.append(((lo_u, hi_u), (hi_v + rail, b1), (sides["lo_u"], sides["hi_u"], tag, vhi)))
             if face == door:
                 # Lapping half a member over each edge, just proud of the
                 # face: it slides over the panels beside it.
@@ -1534,12 +1697,60 @@ def _clad(
                 leaf = ((size[0], size[1], size[2]), centre, face)
         if face not in faces:
             continue
-        for k, ((p0, p1), (q0, q1)) in enumerate(bays):
+        placed = {m.tag: m for m in members}
+        for k, ((p0, p1), (q0, q1), frame) in enumerate(bays):
             size = [0.0, 0.0, 0.0]
-            size[n], size[u], size[v] = thickness, p1 - p0 + 2 * _PANEL_INSERT, q1 - q0 + 2 * _PANEL_INSERT
+            if mount == "bracket":
+                # A clearance short of the bay all round, on the maker's
+                # grid, outside the brackets it is bolted to — flush with
+                # the thinnest member around it unless the seat is given.
+                across, up = _floor_to(p1 - p0 - 2 * clearance, step), _floor_to(q1 - q0 - 2 * clearance, step)
+                if across <= 0 or up <= 0:
+                    raise ValueError(f"frame_unit: the {face} bay is too small for a panel bolted to its brackets")
+                inner = seat if seat is not None else max(min(extent(placed[t], n) for t in frame) / 2 - thickness, 0.0)
+                normal = plane + out * (inner + thickness / 2)
+            else:
+                across, up = p1 - p0 + 2 * _PANEL_INSERT, q1 - q0 + 2 * _PANEL_INSERT
+                normal = plane
+            size[n], size[u], size[v] = thickness, across, up
             tag = face if len(bays) == 1 else f"{face}{k}"
-            sheets.append((tag, (size[0], size[1], size[2]), at((p0 + p1) / 2, (q0 + q1) / 2)))
-    return tuple(sheets), leaf
+            sheets.append((tag, (size[0], size[1], size[2]), at((p0 + p1) / 2, (q0 + q1) / 2, normal)))
+            framed[tag] = frame
+    return tuple(sheets), leaf, framed
+
+
+def frame_loads_declared(loads) -> list[tuple[str, float, bool, str]]:
+    """The loads a frame unit's record carries, as (member, kg, spread,
+    ends): a template's `loads=` mapping (a member's tag -> kg, or ->
+    `{"kg": ..., "spread": ..., "ends": ...}`) or a `FrameUnit`'s list."""
+    if not loads:
+        return []
+    out = []
+    if isinstance(loads, Mapping):
+        for tag, value in loads.items():
+            if isinstance(value, Mapping):
+                unknown = set(value) - {"kg", "spread", "ends"}
+                if unknown or "kg" not in value:
+                    raise ValueError(f"frame_unit: loads[{tag!r}] takes kg, spread and ends, not {sorted(value)}")
+                out.append((str(tag), value["kg"], bool(value.get("spread", False)), str(value.get("ends", "supported"))))
+            else:
+                out.append((str(tag), value, False, "supported"))
+        return out
+    for tag, kg, spread, ends in loads:
+        out.append((str(tag), kg, bool(spread), str(ends)))
+    return out
+
+
+def _tapped(have: Optional[str], end: str) -> str:
+    """A member's tap after `end` is threaded too."""
+    return end if have in (None, end) else "both"
+
+
+def _floor_to(value: float, step: float) -> float:
+    """`value` cut down to a multiple of `step` (as it stands without one)."""
+    if step <= 0:
+        return value
+    return math.floor(value / step + 1e-6) * step
 
 
 def _corner_frame(
@@ -1568,8 +1779,10 @@ def _corner_frame(
             f"FrameUnit: members {a.tag!r} and {b.tag!r} do not lie side by side — nothing to bracket"
         )
     c[i] = (lo_i + hi_i) / 2
-    sa = 1.0 if a.centre[ja] > c[ja] else -1.0
-    sb = 1.0 if b.centre[jb] > c[jb] else -1.0
+    # Each flange runs along its member away from the other one — which,
+    # in the middle of a rail, is not where the rail's own centre lies.
+    sa = 1.0 if c[ja] > b.centre[ja] else -1.0
+    sb = 1.0 if c[jb] > a.centre[jb] else -1.0
     return (c[0], c[1], c[2]), ja, sa, jb, sb, i, hi_i - lo_i
 
 
@@ -1621,12 +1834,18 @@ def _sheet_mm(size: Point3) -> tuple[str, str, str]:
     )
 
 
+def _clear(material: str) -> bool:
+    """A see-through sheet — by its material, whatever the grade
+    (`acrylic-economy` is acrylic)."""
+    return material.split("-")[0] in _CLEAR_SHEETS
+
+
 def _sheet_colour(material: str) -> Color:
-    return CLEAR_SHEET if material in _CLEAR_SHEETS else STEEL
+    return CLEAR_SHEET if _clear(material) else STEEL
 
 
 def _sheet_look(scene, name: str, material: str) -> None:
-    if material in _CLEAR_SHEETS:
+    if _clear(material):
         scene.set_obstacle_material(name, metalness=0.0, roughness=0.08, opacity=_CLEAR_OPACITY)
     else:
         _finish(scene, name, _PAINT)
@@ -1640,10 +1859,12 @@ class FrameUnit:
     joined, where a cap or a foot goes, then `build()`:
 
         F = bt.parts.FrameUnit(scene, "rig", catalog="misumi/hfs/6-series", finish="black")
-        leg = F.member("leg", (0.0, 0.0, 0.0), (0.0, 0.0, 0.72))
+        leg = F.member("leg", (0.0, 0.0, 0.05), (0.0, 0.0, 0.72))
         beam = F.member("beam", (0.0, 0.0, 0.72), (1.14, 0.0, 0.72), section="3060")
-        F.joint(leg, beam)          # one bracket, and the bolts and nuts it takes
+        F.joint(leg, beam)          # one bracket, with the bolts and nuts it takes
         F.cap(beam, "to")
+        F.foot(leg, "adjuster_pad") # screws into the leg: the leg is ordered with an end tap
+        F.load(beam, 20.0)          # kg at its middle, for bt.assembly.check_frames
         built = F.build()
 
     Every member is a box the robot can hit, cut to a length the pack sells
@@ -1661,15 +1882,21 @@ class FrameUnit:
     the origin, a cap as a plate with +z outward) and as the library's
     bracket and a plain plate otherwise, the feet as the library's adjuster
     — all out of collision — and counted; bolts and nuts sit inside the
-    slots and are not drawn at all, but they are still counted, on one
-    hidden resident each (`<name>/hardware/bolts/lot`), since a BOM line
-    needs something in the scene to stand for. The BOM is the cut list: the
-    unit on the group line, one line per profile length, one per hardware
-    article — a cap line per section where the pack sells them that way
-    (`cap_3030`, `cap_3060` …). Changing `detail` changes none of it.
-    `panel` sets a sheet into a bay and `door` hangs a leaf over an
-    opening; they collide, and they are counted on lines of their own
-    (by size, without a part number) in either mode.
+    slots and are not drawn at all, but they are still counted, as items of
+    the unit (`<name>/hardware/bolts` — a line of the bill with no body in
+    the scene). The BOM is the cut list: the
+    unit on the group line, one line per profile length and end machining
+    (`tap`), one per hardware article — a cap line per section where the
+    pack sells them that way (`cap_3030`, `cap_3060` …), a foot line per
+    kind and section. Where the pack sells its brackets as sets
+    (`bracket_set`), a joint is one line — the bracket with its bolts and
+    nuts, the two-row set where the members share a face that broad —
+    unless the pack's `hardware` is `loose`. Changing `detail` changes
+    none of it. `panel` closes a bay with a sheet — set into the slots, or
+    bolted to tapped brackets in its corners, where it is the pack's
+    article with its holes if the pack sells it — and `door` hangs a leaf
+    over an opening; they collide, and they are counted on lines of their
+    own in either mode.
 
     Without a catalog give `section=` (metres, a square side or `(w, d)`):
     the members are one line (`structure.frame`, `model=` / `manufacturer=`)
@@ -1715,13 +1942,17 @@ class FrameUnit:
         self.z0 = float(position[2]) if len(position) > 2 else 0.0
         self.yaw = float(yaw)
         self._members: dict[str, Member] = {}
-        self._joints: list[tuple[str, str]] = []
+        self._joints: list[tuple] = []  # (a, b) or (a, b, the point its bracket faces)
         self._caps: list[tuple[str, str]] = []
-        self._feet: list[str] = []
+        self._feet: list[Union[str, tuple[str, str]]] = []  # a leg, or (a horizontal member, its end)
+        self._foot_kind: Optional[str] = None
+        self._loads: dict[str, tuple[float, bool, str]] = {}  # the member -> (kg, spread, ends)
         self._slabs: list[tuple[str, Point3, Point3, Optional[str]]] = []
-        self._panels: list[tuple[str, Point3, Point3, str]] = []
+        self._panels: list[tuple[str, Point3, Point3, str, str, Optional[tuple[str, str, str, str]]]] = []
         self._door: Optional[tuple[Point3, Point3, str, Optional[str]]] = None
         self._frames: list[tuple[str, Point3]] = []
+        # What `build` records on the unit's part; a template states its own call.
+        self._generator: Optional[tuple[str, dict]] = None
         self._profile_roles = (
             [
                 c["role"]
@@ -1773,30 +2004,53 @@ class FrameUnit:
 
     def member(
         self, tag: str, frm: Point3, to: Point3, *, section: Optional[str] = None, wide: Optional[int] = None,
+        tap: Optional[str] = None,
     ) -> str:
         """A profile from `frm` to `to` (local metres, along one axis), cut
         from the pack's profile `section` (default: its first). For a
         rectangular profile `wide` is the axis across the member its `d`
         side runs along (default: x for a vertical member, z for a
-        horizontal one — on edge). Returns `tag`."""
+        horizontal one — on edge). `tap` threads an end (`frm`, `to` or
+        `both`, see [`tap`][botrail.parts.FrameUnit.tap]). Returns `tag`."""
         if tag in self._members:
             raise ValueError(f"FrameUnit: a member named {tag!r} is already placed")
+        if tap is not None and tap not in _TAPS:
+            raise ValueError(f"FrameUnit: a member's tap is one of {'/'.join(_TAPS)}, not {tap!r}")
         member = Member(
-            tag, self.profile_role(section), tuple(float(v) for v in frm), tuple(float(v) for v in to), wide,  # type: ignore[arg-type]
+            tag, self.profile_role(section), tuple(float(v) for v in frm), tuple(float(v) for v in to), wide, tap,  # type: ignore[arg-type]
         )
         member.across()  # validates the geometry now, not at build
         self._members[tag] = member
         return tag
 
-    def joint(self, a: str, b: str) -> None:
+    def tap(self, tag: str, end: str) -> None:
+        """An end tap on the `frm` or `to` end of a member (`both` for the
+        two): the thread a screw-in foot, a caster or a screw joint goes
+        into. It is machining the maker does to order, so it shows in the
+        profile's part number where the pack sells it
+        (`HFS6-3030-800-LTP` — `frm` is the article's left end, `to` its
+        right) and nowhere in the picture."""
+        member = self._members.get(tag)
+        if member is None:
+            raise ValueError(f"FrameUnit: no member {tag!r} to tap")
+        if end not in _TAPS:
+            raise ValueError(f"FrameUnit: a member is tapped at {'/'.join(_TAPS)}, not {end!r}")
+        self._members[tag] = replace(member, tap=_tapped(member.tap, end))
+
+    def joint(self, a: str, b: str, *, toward: Optional[Point3] = None) -> None:
         """A bracketed butt joint between two members — one bracket
-        (`rules.brackets_per_joint`), with its bolts and nuts."""
+        (`rules.brackets_per_joint`), with its bolts and nuts. The bracket
+        sits in the corner the two make that faces the middle of the unit,
+        or the one that faces `toward` (a local point): a second joint of
+        the same pair facing the other way puts a bracket either side of
+        the member that butts, as a cross member in the middle of a rail
+        takes them."""
         for tag in (a, b):
             if tag not in self._members:
                 raise ValueError(f"FrameUnit: no member {tag!r} to join")
         if a == b:
             raise ValueError("FrameUnit: a joint needs two different members")
-        self._joints.append((a, b))
+        self._joints.append((a, b) if toward is None else (a, b, tuple(float(v) for v in toward)))
 
     def cap(self, tag: str, end: str) -> None:
         """A frame cap on the `frm` or `to` end of a member."""
@@ -1805,15 +2059,57 @@ class FrameUnit:
         self._members[tag].end(end)
         self._caps.append((tag, end))
 
-    def foot(self, tag: str) -> None:
-        """An adjuster foot under the lower end of a vertical member. The
-        member should already stop a foot's height above the floor."""
+    def foot(self, tag: str, kind: Optional[str] = None, *, end: Optional[str] = None) -> None:
+        """A foot under the lower end of a vertical member — or, with
+        `end` (`frm` / `to`), under that end of a horizontal one, where a
+        frame stands on its lower ring. The member should already stop a
+        foot's height above the floor — a foot fills the gap it leaves, or
+        stands as tall as the pack says its article is. `kind` picks among
+        the feet the pack sells (its `foot` component's `kind` — an
+        adjuster unit on a plate, a screw-in adjuster pad, a unit with a
+        caster; default the pack's own), one kind to a unit; the article
+        follows the member's section. A kind that screws into the profile
+        (`rules.foot_tap`) goes under a leg, whose lower end it taps."""
         member = self._members.get(tag)
         if member is None:
             raise ValueError(f"FrameUnit: no member {tag!r} to stand on a foot")
-        if member.axis != 2:
-            raise ValueError(f"FrameUnit: member {tag!r} is not vertical — a foot goes under a leg")
-        self._feet.append(tag)
+        if member.axis == 2:
+            if end is not None:
+                raise ValueError(f"FrameUnit: member {tag!r} is vertical — its foot goes under its lower end")
+        elif end is None:
+            raise ValueError(
+                f"FrameUnit: member {tag!r} is not vertical — a foot goes under a leg, or under an end "
+                "(end='frm' / 'to') of a horizontal member"
+            )
+        else:
+            member.end(end)
+        if kind is not None:
+            if self._foot_kind not in (None, kind):
+                raise ValueError(f"FrameUnit: one kind of foot to a unit — {self._foot_kind!r} is already under a leg")
+            self._foot_kind = kind
+        self._feet.append(tag if end is None else (tag, end))
+
+    def load(self, tag: str, kg: float, *, spread: bool = False, ends: str = "supported") -> None:
+        """What a horizontal member carries, for the maker's deflection
+        guide ([`bt.assembly.check_frames`][botrail.assembly.check_frames]):
+        `kg` at its middle, or with `spread` evenly along it. `ends` is how
+        its two ends are held — `supported` (free to turn: the safe
+        reading, and how a single profile is rated) or `fixed` (how a
+        member of a bracketed frame unit is rated). Nothing is built from
+        it: the load is kept on the unit's record and rated against the
+        pack's stiffness figures when asked."""
+        member = self._members.get(tag)
+        if member is None:
+            raise ValueError(f"FrameUnit: no member {tag!r} to load")
+        if member.axis == 2:
+            raise ValueError(f"FrameUnit: member {tag!r} is vertical — the deflection guide rates beams")
+        if not (isinstance(kg, (int, float)) and kg > 0):
+            raise ValueError(f"FrameUnit: the load on {tag!r} is a mass in kg, not {kg!r}")
+        if ends not in _BEAM_ENDS:
+            raise ValueError(f"FrameUnit: a loaded member's ends are {'/'.join(_BEAM_ENDS)}, not {ends!r}")
+        if tag in self._loads:
+            raise ValueError(f"FrameUnit: member {tag!r} already carries a declared load")
+        self._loads[tag] = (float(kg), bool(spread), ends)
 
     def slab(self, tag: str, size: Point3, at: Point3, *, role: Optional[str] = None) -> str:
         """A board or a panel: a box (local size and centre) that collides.
@@ -1823,19 +2119,45 @@ class FrameUnit:
         self._slabs.append((tag, tuple(float(v) for v in size), tuple(float(v) for v in at), role))  # type: ignore[arg-type]
         return tag
 
-    def panel(self, tag: str, size: Point3, at: Point3, *, material: str = "PC") -> str:
-        """A sheet set into the slots of the members around a bay: a box
-        (local size and centre, its thinnest side the thickness) that
-        collides, drawn see-through for a clear `material` (PC, acrylic,
-        PET). Panels are counted by size — one BOM line per `material`
-        and width x height (`<name>/panels/PC-1040x690`) — and carry no
-        part number: the pack does not sell them."""
-        if any(t == tag for t, _, _, _ in self._panels):
+    def panel(
+        self, tag: str, size: Point3, at: Point3, *, material: str = "PC", mount: str = "slot",
+        around: Optional[Sequence[str]] = None,
+    ) -> str:
+        """A sheet closing a bay: a box (local size and centre, its
+        thinnest side the thickness) that collides, drawn see-through for a
+        clear `material` (PC, acrylic, PET). Panels are counted by size —
+        one BOM line per `material` and width x height
+        (`<name>/panels/PET-905x700`).
+
+        `mount="slot"` (the default) sets it into the slots of the members
+        around it; it carries no part number. `mount="bracket"` bolts it to
+        the brackets in the four corners of its bay — `around` names the
+        members there (low and high along the sheet's first axis, then
+        along its second): where two of them are joined, that joint's
+        bracket is the tapped one that takes a panel screw, and where they
+        are not, a tapped bracket is added. Each such panel takes four
+        screws, and where the pack sells the sheet — in that `material`,
+        thickness and size — its line is the article ordered with its four
+        holes (`PYA4H-905-700-5-F883-G678-N5`)."""
+        if any(t == tag for t, *_ in self._panels):
             raise ValueError(f"FrameUnit: a panel named {tag!r} is already placed")
         size_ = tuple(float(v) for v in size)
         if min(size_) <= 0:
             raise ValueError(f"FrameUnit: panel {tag!r} needs a positive size, not {size}")
-        self._panels.append((tag, size_, tuple(float(v) for v in at), material))  # type: ignore[arg-type]
+        if mount not in PANEL_MOUNTS:
+            raise ValueError(f"FrameUnit: a panel's mount is one of {'/'.join(PANEL_MOUNTS)}, not {mount!r}")
+        frame: Optional[tuple[str, str, str, str]] = None
+        if mount == "bracket":
+            if around is None or len(around) != 4:
+                raise ValueError(
+                    f"FrameUnit: panel {tag!r} is bolted to brackets — around= names the four members "
+                    "around its bay (low and high along its first axis, then along its second)"
+                )
+            for other in around:
+                if other not in self._members:
+                    raise ValueError(f"FrameUnit: no member {other!r} around panel {tag!r}")
+            frame = (around[0], around[1], around[2], around[3])
+        self._panels.append((tag, size_, tuple(float(v) for v in at), material, mount, frame))  # type: ignore[arg-type]
         return tag
 
     def door(self, size: Point3, at: Point3, *, material: str = "PC", model: Optional[str] = None) -> str:
@@ -1857,25 +2179,29 @@ class FrameUnit:
         """A named frame `<name>/<tag>` at a local point (the unit's yaw applies)."""
         self._frames.append((tag, tuple(float(v) for v in at)))  # type: ignore[arg-type]
 
-    def plan(self, plan: FramePlan, *, panel_material: str = "PC", door_model: Optional[str] = None) -> "FrameUnit":
+    def plan(
+        self, plan: FramePlan, *, panel_material: str = "PC", door_model: Optional[str] = None,
+        panel_mount: str = "slot", foot_kind: Optional[str] = None,
+    ) -> "FrameUnit":
         """Everything a template planned, in one go — an enclosure's panels
-        and door in `panel_material`."""
+        and door in `panel_material`, the panels mounted the way the plan
+        was made for (`panel_mount`), the feet of `foot_kind`."""
         for member in plan.members:
             self.member(
                 member.tag, member.frm, member.to,
-                section=None if member.role == "profile" else member.role, wide=member.wide,
+                section=None if member.role == "profile" else member.role, wide=member.wide, tap=member.tap,
             )
         for a, b in plan.joints:
             self.joint(a, b)
         for tag, end in plan.caps:
             self.cap(tag, end)
         for tag in plan.feet:
-            self.foot(tag)
+            self.foot(tag, foot_kind)
         if plan.board is not None:
             size, at = plan.board
             self.slab("top", size, at, role="top")
         for tag, size, at in plan.panels:
-            self.panel(tag, size, at, material=panel_material)
+            self.panel(tag, size, at, material=panel_material, mount=panel_mount, around=plan.bays.get(tag))
         if plan.door is not None:
             size, at, _face = plan.door
             self.door(size, at, material=panel_material, model=door_model)
@@ -1920,15 +2246,15 @@ class FrameUnit:
             return per_section
         return "cap" if self.spec.has_component("cap") else None
 
-    def _bracket_dims(self, a: Member, b: Member) -> tuple[float, float, float]:
+    def _bracket_dims(self, a: Member, b: Member, role: str = "bracket") -> tuple[float, float, float]:
         """(leg, width, thickness) of a bracket, metres: the pack's
-        `bracket.dimensions_mm` (`leg` / `width` / `thickness`), else in
-        proportion to the smaller section the way a 30 mm system's bracket
-        is (28 x 20, 4.5 thick)."""
+        `dimensions_mm` for that bracket article (`leg` / `width` /
+        `thickness`), else in proportion to the smaller section the way a
+        30 mm system's bracket is (28 x 20, 4.5 thick)."""
         s = min(*self.section(a.role), *self.section(b.role))
 
         def dim(key: str, ratio: float) -> float:
-            value = _mm(self.spec.dimension_mm("bracket", key, None)) if self.spec is not None else None
+            value = _mm(self.spec.dimension_mm(role, key, None)) if self.spec is not None else None
             return value if value else s * ratio
 
         return dim("leg", 28 / 30), dim("width", 20 / 30), dim("thickness", 4.5 / 30)
@@ -1944,15 +2270,177 @@ class FrameUnit:
         def has(role: str) -> bool:
             return spec is not None and spec.has_component(role)
 
-        # Members: the massing, grouped by profile and cut length so the BOM
-        # carries one line per part number.
-        groups: dict[tuple[str, float], list[str]] = {}
-        for member in self._members.values():
-            size = self._size(member)
+        # ---- What the pack is asked for, settled before anything is placed:
+        # a length it does not cut, an end tap it does not machine, a foot it
+        # does not sell under that leg, a panel bolted to brackets it does
+        # not have — each stops the unit here.
+        footed = has("foot") and bool(self._feet)
+        foot_kind: Optional[str] = None
+        foot_kinded = footed and spec.local("foot", "kind") is not None  # type: ignore[union-attr]
+        foot_sectioned = footed and spec.local("foot", "section") is not None  # type: ignore[union-attr]
+        if self._foot_kind is not None and self._feet:
+            if not foot_kinded:
+                raise ValueError(
+                    f"{'FrameUnit' if spec is None else spec.id}: a foot of kind {self._foot_kind!r} needs a pack "
+                    "that sells its feet by kind"
+                )
+        if foot_kinded:
+            foot_kind = spec.choose("kind", self._foot_kind, role="foot")  # type: ignore[union-attr]
+        taps = {tag: member.tap for tag, member in self._members.items()}
+        standing = [(foot, None) if isinstance(foot, str) else (foot[0], foot[1]) for foot in self._feet]
+        screwed = foot_kind is not None and foot_kind in (spec.rule("foot_tap") or ())  # type: ignore[union-attr]
+        for tag, end in standing if screwed else ():
+            # A foot that screws into the leg: the leg's lower end is tapped.
+            member = self._members[tag]
+            if end is not None:
+                raise ValueError(
+                    f"{spec.id}: a foot of kind {foot_kind!r} screws into the end of a leg — "  # type: ignore[union-attr]
+                    f"member {tag!r} is horizontal"
+                )
+            taps[tag] = _tapped(taps[tag], "frm" if member.frm[2] <= member.to[2] else "to")
+        feet: list[tuple[str, Optional[str], dict, str]] = []  # the member, its end, what the foot is ordered by, its group
+        for tag, end in standing if footed else ():
+            values = dict(self.params)
+            if foot_kinded:
+                values["kind"] = foot_kind
+            group = f"{name}/hardware/feet"
+            if foot_sectioned:
+                values["section"] = spec.choose("section", self._short(self._members[tag].role), role="foot")  # type: ignore[union-attr]
+                group += f"/{values['section']}"
+            spec.part_number("foot", **values)  # type: ignore[union-attr] — a kind not sold under this section stops here
+            feet.append((tag, end, values, group))
+
+        cuts: dict[str, tuple[float, Optional[str], dict]] = {}  # tag -> (mm, tap, what the profile is ordered by)
+        for tag, member in self._members.items():
             mm = round(member.length * 1000.0, 3)
+            tap = taps[tag]
+            values = dict(self.params)
             if spec is not None:
                 mm = float(spec.choose("length_mm", mm, role=member.role))
-                oname = f"{name}/profiles/{self._short(member.role)}/l{_plain(mm)}/{member.tag}"
+                if spec.local(member.role, "tap") is not None:
+                    values["tap"] = spec.choose("tap", tap or "none", role=member.role)
+                elif tap is not None:
+                    raise ValueError(
+                        f"{spec.id}: profile {self._short(member.role)!r} is not sold with an end tap "
+                        f"(member {tag!r})"
+                    )
+            cuts[tag] = (mm, tap, {**values, "length_mm": mm})
+
+        def corner(a_tag: str, b_tag: str, facing: Optional[Point3]) -> tuple:
+            """Where the bracket of a joint goes: the corner the two
+            members make that faces `facing` (the middle of the unit
+            unless the joint or a panel says otherwise)."""
+            a, b = self._members[a_tag], self._members[b_tag]
+            return _corner_frame(a, b, self._size(a), self._size(b), interior if facing is None else facing)
+
+        # Panels bolted to brackets: each takes the brackets in the four
+        # corners of its bay — the joint's own where the two members are
+        # joined (a joint holds one panel; one that already faces the bay
+        # first), one more where they are not.
+        pairs = [(pair[0], pair[1]) for pair in self._joints]
+        faces: list[Optional[Point3]] = [pair[2] if len(pair) > 2 else None for pair in self._joints]
+        held: dict[int, Point3] = {}  # the joint -> the centre of the panel it holds
+        added: list[tuple[str, str, Point3]] = []
+        bolted = 0
+        for tag, _size, at, _material, mount, around in self._panels:
+            if mount != "bracket" or around is None:
+                continue
+            bolted += 1
+            ulo, uhi, vlo, vhi = around
+            for a_tag, b_tag in ((ulo, vlo), (ulo, vhi), (uhi, vlo), (uhi, vhi)):
+                want = corner(a_tag, b_tag, at)[0]
+                free = [j for j, pair in enumerate(pairs) if j not in held and set(pair) == {a_tag, b_tag}]
+                facing = [j for j in free if math.dist(corner(*pairs[j], faces[j])[0], want) < 1e-9]
+                if facing or free:
+                    held[(facing or free)[0]] = at
+                else:
+                    added.append((a_tag, b_tag, at))
+        # Every bracket: the members it joins, the point its corner faces,
+        # and whether it holds a panel.
+        joints: list[tuple[str, str, Optional[Point3], bool]] = [
+            (a, b, held.get(j, faces[j]), j in held) for j, (a, b) in enumerate(pairs)
+        ] + [(a, b, at, True) for a, b, at in added]
+
+        set_family = has("bracket_set")
+        hardware = str(self.params.get("hardware", "set" if set_family else "loose"))
+        wide_from = _mm(spec.rule("wide_bracket_from_mm")) if spec is not None else None
+
+        def bracket_role(room: float, panel: bool) -> Optional[str]:
+            """The bracket article for a joint: the plain bracket that takes
+            its bolts and nuts as lines of their own, or one of the pack's
+            sets — the wide one where the members share a face that broad,
+            the tapped one where the bracket holds a panel."""
+            if not panel and (hardware == "loose" or not set_family):
+                return "bracket" if has("bracket") else None
+            suffix = "_tapped" if panel else ""
+            wide = wide_from is not None and room >= wide_from - 1e-9
+            for role in ([f"bracket_set_wide{suffix}"] if wide else []) + [f"bracket_set{suffix}"]:
+                if has(role):
+                    return role
+            if panel:
+                raise ValueError(
+                    f"{spec.id}: this pack sells no tapped bracket, so a panel cannot be bolted to its "  # type: ignore[union-attr]
+                    "frame — mount='slot' sets it into the slots"
+                )
+            return "bracket" if has("bracket") else None
+
+        placed: list[tuple[int, str, tuple]] = []  # the joint, its bracket article, where the bracket goes
+        for j, (a_tag, b_tag, facing_at, holds) in enumerate(joints):
+            if spec is None:
+                break
+            frame = corner(a_tag, b_tag, facing_at)
+            role = bracket_role(frame[6], holds)
+            if role is not None:
+                placed.append((j, role, (self._members[a_tag], self._members[b_tag], frame)))
+
+        def sheet_mm(size: Point3) -> tuple[float, float, float]:
+            """A sheet's long side, short side and thickness in mm — how a
+            panel is ordered (the long side first)."""
+            t_axis = min(range(3), key=lambda k: size[k])
+            sides = sorted((round(size[k] * 1000.0, 3) for k in range(3) if k != t_axis), reverse=True)
+            return sides[0], sides[1], round(size[t_axis] * 1000.0, 3)
+
+        def sheet_article(size: Point3, material: str, mount: str) -> tuple[Optional[dict], Optional[str]]:
+            """What a bolted panel is ordered by where the pack lists it in
+            that material — its sides, thickness and the pitch of its four
+            holes. A sheet the pack does not supply is a plain line; one it
+            supplies but not at this size keeps its holes and its hardware
+            and says so on its line, the way the maker's own design tool
+            lists a non-standard panel."""
+            if mount != "bracket" or not has("panel"):
+                return None, None
+            sold = spec.local("panel", "material")  # type: ignore[union-attr]
+            if not isinstance(sold, dict) or material not in (sold.get("values") or ()):
+                return None, None
+            long, short, thick = sheet_mm(size)
+            # The holes sit where the brackets' taps are: a fixed way in
+            # from the frame, so a clearance less from the sheet's edge.
+            edge = float(spec.rule("panel_hole_inset_mm", 12.0)) - float(spec.rule("panel_clearance_mm", 1.0))  # type: ignore[union-attr]
+            values = {**self.params, "material": material}
+            for key, value in (
+                ("thickness_mm", thick), ("width_mm", long), ("height_mm", short),
+                ("pitch_w_mm", long - 2 * edge), ("pitch_h_mm", short - 2 * edge),
+            ):
+                if spec.local("panel", key) is None:  # type: ignore[union-attr]
+                    values[key] = value
+                    continue
+                try:
+                    values[key] = spec.choose(key, value, role="panel")  # type: ignore[union-attr]
+                except ValueError:
+                    return None, f"not a size {spec.id} lists"  # type: ignore[union-attr]
+            return values, None
+
+        sheet_values = [sheet_article(size, material, mount) for _tag, size, _at, material, mount, _ in self._panels]
+
+        # ---- Members: the massing, grouped by profile, cut length and end
+        # machining so the BOM carries one line per part number.
+        groups: dict[tuple[str, float, Optional[str]], list[str]] = {}
+        for member in self._members.values():
+            size = self._size(member)
+            mm, tap, _values = cuts[member.tag]
+            if spec is not None:
+                cut = f"l{_plain(mm)}" + (f"-{tap}" if tap else "")
+                oname = f"{name}/profiles/{self._short(member.role)}/{cut}/{member.tag}"
             else:
                 oname = f"{name}/members/{member.tag}"
             made = scene.add_box(oname, size=size, position=self._world(member.centre), quaternion=q, color=colour)
@@ -1968,7 +2456,7 @@ class FrameUnit:
                 else:
                     _profile_look(scene, made, member, size)
             built.obstacles.append(made)
-            groups.setdefault((member.role, mm), []).append(made)
+            groups.setdefault((member.role, mm, tap), []).append(made)
 
         # Boards and panels: massing too.
         for tag, size, at, _role in self._slabs:
@@ -1977,8 +2465,8 @@ class FrameUnit:
             built.obstacles.append(made)
         # Panels and the door leaf: massing too, counted after the frame.
         sheets: dict[str, list[str]] = {}
-        sheet_rows: dict[str, str] = {}
-        for tag, size, at, material in self._panels:
+        sheet_rows: dict[str, tuple[str, Optional[dict]]] = {}
+        for (tag, size, at, material, mount, _around), (values, unlisted) in zip(self._panels, sheet_values):
             w_mm, h_mm, t_mm = _sheet_mm(size)
             group = f"{name}/panels/{''.join(c if c.isalnum() else '_' for c in material)}-{w_mm}x{h_mm}"
             made = scene.add_box(f"{group}/{tag}", size=size, position=self._world(at), quaternion=q,
@@ -1986,7 +2474,11 @@ class FrameUnit:
             _sheet_look(scene, made, material)
             built.obstacles.append(made)
             sheets.setdefault(group, []).append(made)
-            sheet_rows[group] = f"{material} panel {w_mm}x{h_mm} t{t_mm}"
+            text = f"{material} panel {w_mm}x{h_mm} t{t_mm}"
+            if mount == "bracket":
+                holes = int(spec.rule("panel_holes", 4) or 4) if spec is not None else 4
+                text += f", {holes} holes" + (f" ({unlisted})" if unlisted else "")
+            sheet_rows[group] = (text, values)
         leaf_row: Optional[str] = None
         if self._door is not None:
             size, at, material, door_model = self._door
@@ -2001,8 +2493,17 @@ class FrameUnit:
 
         def pin_sheets() -> None:
             for group, names in sheets.items():
-                scene.set_part(group, kind="group", category="structure.frame.panel", qty=len(names),
-                               model=sheet_rows[group])
+                text, values = sheet_rows[group]
+                if values is None:
+                    scene.set_part(group, kind="group", category="structure.frame.panel", qty=len(names), model=text)
+                else:
+                    # The sheet as the maker cuts and drills it to order.
+                    scene.set_part(
+                        group, kind="group", category=spec.category("panel", "structure.frame.panel"),  # type: ignore[union-attr]
+                        qty=len(names), catalog=spec.catalog_ref, manufacturer=self.manufacturer,  # type: ignore[union-attr]
+                        model=spec.part_number("panel", **values), description=text,  # type: ignore[union-attr]
+                        **_kg(spec.mass_kg("panel", **values)),  # type: ignore[union-attr]
+                    )
             if leaf_row is not None:
                 scene.set_part(f"{name}/door", category="structure.door", qty=1, model=leaf_row)
 
@@ -2010,8 +2511,9 @@ class FrameUnit:
             scene.add_frame(f"{name}/{tag}", position=self._world(at), quaternion=q)
             built.frames.append(f"{name}/{tag}")
 
-        # Hardware: residents in both detail modes (the BOM stands on them),
-        # drawn only in full — and never collided.
+        # Hardware: the brackets, caps and feet are residents in both detail
+        # modes (the BOM stands on them), drawn only in full — and never
+        # collided. The bolts and nuts in the slots have no body: items.
         def hidden(made: str, drawn: bool) -> str:
             scene.set_obstacle_enabled(made, False)
             if not drawn:
@@ -2019,65 +2521,63 @@ class FrameUnit:
             built.obstacles.append(made)
             return made
 
-        brackets = 0
-        if has("bracket"):
-            per_joint = int(spec.rule("brackets_per_joint", 1) or 1)  # type: ignore[union-attr]
-            own = spec.visual("bracket")  # type: ignore[union-attr]
-            for j, (a_tag, b_tag) in enumerate(self._joints):
-                a, b = self._members[a_tag], self._members[b_tag]
-                c, ja, sa, jb, sb, i, room = _corner_frame(a, b, self._size(a), self._size(b), interior)
-                leg, width, thickness = self._bracket_dims(a, b)
-                width = min(width, room)
-                # The resident is the bracket's own box, in the inside corner
-                # of the joint with its flanges along the two members.
-                centre = list(c)
-                centre[ja] += sa * leg / 2
-                centre[jb] += sb * leg / 2
-                box = [0.0, 0.0, 0.0]
-                box[ja], box[jb], box[i] = leg, leg, width
-                for k in range(per_joint):
-                    suffix = f"{j}" + (f"_{k}" if per_joint > 1 else "")
-                    made = scene.add_box(
-                        f"{name}/hardware/brackets/{suffix}", size=(box[0], box[1], box[2]),
-                        position=self._world((centre[0], centre[1], centre[2])), quaternion=q, color=DARK_STEEL,
-                    )
-                    _finish(scene, made, _CAST_METAL)
-                    hidden(made, full)
-                    brackets += 1
-                    if not full:
-                        continue
-                    if own is not None:
-                        # The pack's article: authored with its fold corner at
-                        # the origin, one flange along +x, the other along +y,
-                        # the width centred on z — turned onto the members.
-                        columns = _columns((ja, jb, i), (sa, sb, 1.0), flip=2)
-                        shift = [0.0, 0.0, 0.0]
-                        shift[ja], shift[jb] = -sa * leg / 2, -sb * leg / 2
-                        scene.set_obstacle_visual_asset(
-                            made, str(own[0]), own[1], _transform(columns, (shift[0], shift[1], shift[2])),
-                            color_override=False,
-                        )
-                        scene.set_obstacle_material(made)
-                    elif _load_trim(
-                        scene, built, spec, "bracket", f"{name}/trim/bracket{suffix}", self._world(c), q,
-                        parameters=self.params, leg=leg, width=width, thickness=thickness,
-                    ):
-                        scene.set_obstacle_visible(made, False)
-                    else:
-                        # The library's bracket: a unit box whose (-x, -y) corner
-                        # is the fold, scaled to (leg, leg, width).
-                        columns = _columns((ja, jb, i), (sa * leg, sb * leg, width), flip=2)
-                        scene.set_obstacle_visual_asset(
-                            made, str(shape_path("bracket")), "/Shapes/bracket", _transform(columns), color_override=False,
-                        )
-                        scene.set_obstacle_material(made)
-        for role, plural in (("bolt", "bolts"), ("nut", "nuts")):
-            if has(role) and brackets:
+        # A pack that sells its brackets as sets keeps a line per article —
+        # plain, wide, tapped — so they stand in groups of their own.
+        bracket_groups: dict[str, str] = {}
+        bracket_counts: dict[str, int] = {}
+        per_joint = int(spec.rule("brackets_per_joint", 1) or 1) if spec is not None else 1
+        for j, role, (a, b, frame) in placed:
+            c, ja, sa, jb, sb, i, room = frame
+            leg, width, thickness = self._bracket_dims(a, b, role)
+            width = min(width, room)
+            group = f"{name}/hardware/brackets"
+            if set_family:
+                group += "/" + ("loose" if role == "bracket" else role.removeprefix("bracket_"))
+            bracket_groups[role] = group
+            own = spec.visual(role)  # type: ignore[union-attr]
+            # The resident is the bracket's own box, in the inside corner
+            # of the joint with its flanges along the two members.
+            centre = list(c)
+            centre[ja] += sa * leg / 2
+            centre[jb] += sb * leg / 2
+            box = [0.0, 0.0, 0.0]
+            box[ja], box[jb], box[i] = leg, leg, width
+            for k in range(per_joint):
+                suffix = f"{j}" + (f"_{k}" if per_joint > 1 else "")
                 made = scene.add_box(
-                    f"{name}/hardware/{plural}/lot", size=(0.001, 0.001, 0.001),
-                    position=self._world(interior), quaternion=q, color=DARK_STEEL,
+                    f"{group}/{suffix}", size=(box[0], box[1], box[2]),
+                    position=self._world((centre[0], centre[1], centre[2])), quaternion=q, color=DARK_STEEL,
                 )
-                hidden(made, False)
+                _finish(scene, made, _CAST_METAL)
+                hidden(made, full)
+                bracket_counts[role] = bracket_counts.get(role, 0) + 1
+                if not full:
+                    continue
+                if own is not None:
+                    # The pack's article: authored with its fold corner at
+                    # the origin, one flange along +x, the other along +y,
+                    # the width centred on z — turned onto the members.
+                    columns = _columns((ja, jb, i), (sa, sb, 1.0), flip=2)
+                    shift = [0.0, 0.0, 0.0]
+                    shift[ja], shift[jb] = -sa * leg / 2, -sb * leg / 2
+                    scene.set_obstacle_visual_asset(
+                        made, str(own[0]), own[1], _transform(columns, (shift[0], shift[1], shift[2])),
+                        color_override=False,
+                    )
+                    scene.set_obstacle_material(made)
+                elif _load_trim(
+                    scene, built, spec, role, f"{name}/trim/bracket{suffix}", self._world(c), q,
+                    parameters=self.params, leg=leg, width=width, thickness=thickness,
+                ):
+                    scene.set_obstacle_visible(made, False)
+                else:
+                    # The library's bracket: a unit box whose (-x, -y) corner
+                    # is the fold, scaled to (leg, leg, width).
+                    columns = _columns((ja, jb, i), (sa * leg, sb * leg, width), flip=2)
+                    scene.set_obstacle_visual_asset(
+                        made, str(shape_path("bracket")), "/Shapes/bracket", _transform(columns), color_override=False,
+                    )
+                    scene.set_obstacle_material(made)
         cap_rows: dict[str, tuple[str, int]] = {}
         for k, (tag, end) in enumerate(self._caps):
             member = self._members[tag]
@@ -2114,34 +2614,48 @@ class FrameUnit:
                 parameters=self.params, w=size[w_axis], d=size[d_axis], thickness=thickness,
             ):
                 scene.set_obstacle_visible(made, False)
-        if has("foot"):
-            rise = _mm(spec.dimension_mm("foot", "height", 30.0)) or 0.03  # type: ignore[union-attr]
-            for k, tag in enumerate(self._feet):
-                member = self._members[tag]
-                size = self._size(member)
-                across = max(size[axis] for axis in member.across())
+        foot_rows: dict[str, tuple[dict, int]] = {}
+        stated = _mm(spec.dimension_mm("foot", "height", None)) if footed else None  # type: ignore[union-attr]
+        for k, (tag, end, values, group) in enumerate(feet):
+            member = self._members[tag]
+            size = self._size(member)
+            across = max(size[axis] for axis in member.across())
+            if end is None:
                 bottom = min(member.frm[2], member.to[2])
-                at = (member.centre[0], member.centre[1], bottom - rise / 2)
-                pad = _mm(spec.dimension_mm("foot", "pad", across * 1200.0)) or across * 1.2  # type: ignore[union-attr]
-                oname = f"{name}/hardware/feet/{k}"
-                if full and not spec.trim("foot"):  # type: ignore[union-attr]
-                    made = shaped_box(scene, oname, "adjuster", (pad, pad, rise), self._world(at), quaternion=q)
-                    built.obstacles.append(made)
-                else:
-                    made = scene.add_box(oname, size=(pad, pad, rise), position=self._world(at), quaternion=q, color=DARK_STEEL)
-                    hidden(made, False)
-                    if full:
-                        _load_trim(
-                            scene, built, spec, "foot", f"{name}/trim/foot{k}", self._world(at), q,
-                            parameters=self.params, section=across, height=rise, pad=pad,
-                        )
+                under = (member.centre[0], member.centre[1])
+            else:
+                # Under the corner at that end of a horizontal member: half
+                # a section in from the end.
+                point = list(member.end(end))
+                point[member.axis] += (-1.0 if point[member.axis] > member.centre[member.axis] else 1.0) * across / 2
+                bottom = member.centre[2] - size[2] / 2
+                under = (point[0], point[1])
+            # As tall as the pack says the article is; else the gap the member
+            # leaves above the unit's floor (30 mm under one that leaves none).
+            rise = stated or (bottom if bottom > 1e-6 else 0.03)
+            at = (under[0], under[1], bottom - rise / 2)
+            pad = _mm(spec.dimension_mm("foot", "pad", across * 1200.0)) or across * 1.2  # type: ignore[union-attr]
+            oname = f"{group}/{k}"
+            if full and not spec.trim("foot"):  # type: ignore[union-attr]
+                made = shaped_box(scene, oname, "adjuster", (pad, pad, rise), self._world(at), quaternion=q)
+                built.obstacles.append(made)
+            else:
+                made = scene.add_box(oname, size=(pad, pad, rise), position=self._world(at), quaternion=q, color=DARK_STEEL)
+                hidden(made, False)
+                if full:
+                    _load_trim(
+                        scene, built, spec, "foot", f"{name}/trim/foot{k}", self._world(at), q,
+                        parameters=self.params, section=across, height=rise, pad=pad,
+                    )
+            foot_rows[group] = (values, foot_rows.get(group, (values, 0))[1] + 1)
 
         # The bill: the unit, then one line per profile length, then the hardware.
         extent = tuple(round((hi[i] - lo[i]) * 1000.0) for i in range(3))
         label = f"{extent[0]}x{extent[1]}x{extent[2]}"
+        generator = self._generator or self._snapshot()
         if spec is None:
             scene.set_part(
-                name, kind="group", category="structure.frame", qty=1,
+                name, kind="group", category="structure.frame", qty=1, generator=generator,
                 **_identity(self.model or f"frame unit {label}", self.manufacturer, self.attributes),
             )
             pin_sheets()
@@ -2152,43 +2666,52 @@ class FrameUnit:
         scene.set_part(
             name, kind="group", category="structure.frame", qty=1, catalog=spec.catalog_ref,
             manufacturer=self.manufacturer, model=self.model or f"frame unit {label} ({section_label})",
-            description=spec.name, **{**recorded, "section_mm": section_label, **self.attributes},
+            description=spec.name, generator=generator,
+            **{**recorded, "section_mm": section_label, **self.attributes},
         )
-        for (role, mm), names in sorted(groups.items(), key=lambda item: (item[0][0], -item[0][1])):
+        for (role, mm, tap), names in sorted(groups.items(), key=lambda item: (item[0][0], -item[0][1], item[0][2] or "")):
             prefix = names[0].rsplit("/", 1)[0]
+            values = cuts[names[0].rsplit("/", 1)[1]][2]
             scene.set_part(
                 prefix, kind="group", category=spec.category(role, "structure.frame.profile"), qty=len(names),
                 catalog=spec.catalog_ref, manufacturer=self.manufacturer,
-                model=spec.part_number(role, **self.params, length_mm=mm),
-                **_kg(spec.mass_kg(role, **self.params, length_mm=mm)),
+                model=spec.part_number(role, **values), **_kg(spec.mass_kg(role, **values)),
             )
-        if brackets:
-            nuts_per = int(spec.rule("nuts_per_bracket", 2) or 0)
-            bolts_per = int(spec.rule("bolts_per_bracket", nuts_per) or 0)
-            for role, plural, qty in (
-                ("bracket", "brackets", brackets),
-                ("bolt", "bolts", brackets * bolts_per),
-                ("nut", "nuts", brackets * nuts_per),
-            ):
-                if has(role) and qty:
-                    scene.set_part(
-                        f"{name}/hardware/{plural}", kind="group",
-                        category=spec.category(role, "structure.frame.hardware"), qty=qty,
-                        catalog=spec.catalog_ref, manufacturer=self.manufacturer,
-                        model=spec.part_number(role, **self.params), **_kg(spec.mass_kg(role, **self.params)),
-                    )
+        for role, count in bracket_counts.items():
+            # The brackets stand in the scene, so their line is the group's.
+            scene.set_part(
+                bracket_groups[role], kind="group", category=spec.category(role, "structure.frame.hardware"),
+                qty=count, catalog=spec.catalog_ref, manufacturer=self.manufacturer,
+                model=spec.part_number(role, **self.params), **_kg(spec.mass_kg(role, **self.params)),
+            )
+        nuts_per = int(spec.rule("nuts_per_bracket", 2) or 0)
+        bolts_per = int(spec.rule("bolts_per_bracket", nuts_per) or 0)
+        # What a bracket takes that it does not come with — its bolts and
+        # nuts — and the screws of the bolted panels: counted, not placed.
+        for role, plural, qty in (
+            ("bolt", "bolts", bracket_counts.get("bracket", 0) * bolts_per),
+            ("nut", "nuts", bracket_counts.get("bracket", 0) * nuts_per),
+            ("panel_screw", "panel_screws", bolted * int(spec.rule("panel_holes", 4) or 0)),
+        ):
+            if has(role) and qty:
+                scene.set_part(
+                    f"{name}/hardware/{plural}", kind="item", parent=name,
+                    category=spec.category(role, "structure.frame.hardware"), qty=qty,
+                    catalog=spec.catalog_ref, manufacturer=self.manufacturer,
+                    model=spec.part_number(role, **self.params), **_kg(spec.mass_kg(role, **self.params)),
+                )
         for group, (role, count) in cap_rows.items():
             scene.set_part(
                 group, kind="group", category=spec.category(role, "structure.frame.hardware"), qty=count,
                 catalog=spec.catalog_ref, manufacturer=self.manufacturer,
                 model=spec.part_number(role, **self.params), **_kg(spec.mass_kg(role, **self.params)),
             )
-        if has("foot") and self._feet:
+        for group, (values, count) in foot_rows.items():
             scene.set_part(
-                f"{name}/hardware/feet", kind="group",
-                category=spec.category("foot", "structure.frame.hardware"), qty=len(self._feet),
+                group, kind="group",
+                category=spec.category("foot", "structure.frame.hardware"), qty=count,
                 catalog=spec.catalog_ref, manufacturer=self.manufacturer,
-                model=spec.part_number("foot", **self.params), **_kg(spec.mass_kg("foot", **self.params)),
+                model=spec.part_number("foot", **values), **_kg(spec.mass_kg("foot", **values)),
             )
         for tag, _size, _at, role in self._slabs:
             if role is not None and spec.has_component(role):
@@ -2207,6 +2730,58 @@ class FrameUnit:
             labels.append(f"{_plain(round(w * 1000.0, 3))}x{_plain(round(d * 1000.0, 3))}")
         return " + ".join(labels)
 
+    def _snapshot(self) -> Optional[tuple[str, dict]]:
+        """The unit as it stands at `build` — what was placed, not how the
+        calls came — as the record a rebuild replays (`_frame_unit_replay`)."""
+        return _record("FrameUnit", {
+            "catalog": _pack_arg(self.spec), "section": self._section_given,
+            "position": (self.x, self.y, self.z0), "yaw": self.yaw, "detail": self.mode,
+            "model": self.model, "manufacturer": self.manufacturer, "color": self._color,
+            "params": {**self.params, **self.attributes},
+            "members": [
+                (m.tag, None if m.role == "profile" else m.role, m.frm, m.to, m.wide, m.tap)
+                for m in self._members.values()
+            ],
+            "joints": self._joints, "caps": self._caps, "feet": self._feet, "foot_kind": self._foot_kind,
+            "slabs": self._slabs, "panels": self._panels, "door": self._door, "frames": self._frames,
+            "loads": [(tag, kg, spread, ends) for tag, (kg, spread, ends) in self._loads.items()],
+        })
+
+
+def _frame_unit_replay(
+    scene, name: str, *, catalog=None, section=None, position=(0.0, 0.0), yaw=0.0, detail=None,
+    model=None, manufacturer=None, color=None, params=None, members=(), joints=(), caps=(), feet=(),
+    slabs=(), panels=(), door=None, frames=(), foot_kind=None, loads=(),
+) -> Built:
+    """A `FrameUnit` built again from the record its `build` left (one
+    written before members had taps and panels a mount reads the same)."""
+    unit = FrameUnit(
+        scene, name, catalog=catalog, section=section, position=position, yaw=yaw, detail=detail,
+        model=model, manufacturer=manufacturer, color=color, **(params or {}),
+    )
+    for tag, profile, frm, to, wide, *more in members:
+        unit.member(tag, frm, to, section=profile, wide=wide, tap=more[0] if more else None)
+    for a, b, *more in joints:
+        unit.joint(a, b, toward=more[0] if more else None)
+    for tag, end in caps:
+        unit.cap(tag, end)
+    for foot in feet:
+        tag, end = (foot, None) if isinstance(foot, str) else foot
+        unit.foot(tag, foot_kind, end=end)
+    for tag, kg, spread, ends in frame_loads_declared(loads):
+        unit.load(tag, kg, spread=spread, ends=ends)
+    for tag, size, at, role in slabs:
+        unit.slab(tag, size, at, role=role)
+    for tag, size, at, material, *more in panels:
+        mount, around = more if more else ("slot", None)
+        unit.panel(tag, size, at, material=material, mount=mount, around=around)
+    if door is not None:
+        size, at, material, door_model = door
+        unit.door(size, at, material=material, model=door_model)
+    for tag, at in frames:
+        unit.frame(tag, at)
+    return unit.build()
+
 
 def frame_unit(
     scene,
@@ -2221,14 +2796,17 @@ def frame_unit(
     legs: Optional[str] = None,
     rails: Optional[str] = None,
     lower_rails: Optional[float] = 0.0,
-    feet: Optional[bool] = None,
+    feet: Optional[Union[bool, str]] = None,
+    foot: Optional[float] = None,
     top: Optional[float] = None,
     panels: Optional[Sequence[str]] = None,
     openings: Optional[dict] = None,
     door: Optional[str] = None,
     panel: float = 0.005,
     panel_material: str = "PC",
+    panel_mount: Optional[str] = None,
     door_model: Optional[str] = None,
+    loads: Optional[Mapping[str, Any]] = None,
     yaw: float = 0.0,
     model: Optional[str] = None,
     manufacturer: Optional[str] = None,
@@ -2254,7 +2832,14 @@ def frame_unit(
     mid-rails that join the cut list; `door=face` hangs a leaf over that
     face's opening, `<name>/door`, standing closed just proud of the face
     (drive it with `scene.add_linear_axis`). Panels are BOM lines by size
-    and the door one line, without part numbers (`door_model` names it).
+    and the door one line (`door_model` names it). `panel_mount` is how
+    the sheets are held: `"slot"` sets them into the slots, without part
+    numbers; `"bracket"` bolts each to the brackets in the corners of its
+    bay — a millimetre short of the bay all round, four tapped brackets
+    and four screws to a sheet, and, where the pack sells sheets of that
+    material and thickness, the line is the article ordered with its
+    holes. The default is `"bracket"` where the pack sells the tapped
+    bracket and the sheet, `"slot"` otherwise.
 
     With `catalog=` — the id of a frame *system* pack (a maker's profile
     series: profiles by the millimetre, brackets, bolts, nuts, caps, feet),
@@ -2265,18 +2850,47 @@ def frame_unit(
     along the width), and the BOM is the cut list: one line per profile
     length (`HFS6-3030-1140` x2 …), one per hardware article, counted from
     the joints the way the makers' own standard units are (see
-    [`frame_unit_plan`][botrail.parts.frame_unit_plan]). `lower_rails` is
-    the lower ring's height above the legs' bottom (`None` for none); `feet`
-    puts the pack's adjusters under the legs (default: when the pack sells
-    them); a pack that sizes `width_mm` / `depth_mm` / `height_mm` may
-    leave `size` out. Without a catalog `section` is the profile's side in
-    metres (or `(w, d)`) and the unit is one line.
+    [`frame_unit_plan`][botrail.parts.frame_unit_plan]). The brackets are
+    the pack's sets where it sells them (a bracket with its bolts and
+    nuts, one line — the wide one where two members share a face that
+    broad), or with `hardware="loose"` the plain bracket and its bolts and
+    nuts on lines of their own. `lower_rails` is the lower ring's height
+    above the legs' bottom (`None` for none); `feet` puts the pack's feet
+    under the legs — `True`, or the kind where the pack sells several
+    (`"adjuster_pad"` screws into the legs, which are then ordered with an
+    end tap) — and `foot` is the height they stand the legs off the floor
+    (metres; the pack's own figure where it states one, and 30 mm of room
+    under the legs where the pack sells no feet at all). Left out, a
+    table stands on feet when the pack sells one of a stated height; a
+    pack that sizes `width_mm` / `depth_mm` / `height_mm` may leave `size`
+    out. Without a catalog `section` is the profile's side in metres (or
+    `(w, d)`) and the unit is one line.
+
+    `loads` says what the horizontal members carry, by their tags
+    (`{"rail_top_x0": 20.0}` — kg at the middle of the front top rail; or
+    `{"kg": 20.0, "spread": True, "ends": "fixed"}` for a load spread
+    along it and ends held as in a bracketed unit; see
+    [`FrameUnit.load`][botrail.parts.FrameUnit.load]). It builds nothing:
+    [`bt.assembly.check_frames`][botrail.assembly.check_frames] rates each
+    against the deflection guide the pack carries.
 
     `detail="full"` (the default with a catalog) draws the members as T-slot
     extrusions (the pack's own profile, or the shape library's `tslot`,
     tinted for the finish) and adds the brackets, caps and feet — decoration
     that never collides. The members are what a robot can hit in either
-    mode, and the BOM is the same in either mode."""
+    mode, and the BOM is the same in either mode.
+
+    The call is recorded on the unit's part, so
+    [`rebuild`][botrail.parts.rebuild] can build it again with one argument
+    changed — also after the cell has been through a project file."""
+    call = {
+        "size": size, "position": position, "template": template, "detail": detail, "section": section,
+        "legs": legs, "rails": rails, "lower_rails": lower_rails, "feet": feet, "foot": foot, "top": top,
+        "panels": panels, "openings": openings, "door": door, "panel": panel, "panel_material": panel_material,
+        "panel_mount": panel_mount, "door_model": door_model, "loads": loads, "yaw": yaw, "model": model,
+        "manufacturer": manufacturer, "color": color,
+        **attributes,
+    }
     spec = None
     params: dict = {}
     side: Optional[Section] = None
@@ -2309,28 +2923,67 @@ def frame_unit(
         scene, name, catalog=None if spec is None else catalog, section=side, position=position, yaw=yaw,
         detail=detail, model=model, manufacturer=manufacturer, color=color, **params, **attributes,
     )
-    cladding = {"panels": panels, "openings": openings, "door": door, "panel": panel}
+    if panel_mount is not None and panel_mount not in PANEL_MOUNTS:
+        raise ValueError(f"frame_unit: panel_mount is one of {'/'.join(PANEL_MOUNTS)}, not {panel_mount!r}")
+    cladding: dict = {"panels": panels, "openings": openings, "door": door, "panel": panel}
+    foot_kind = feet if isinstance(feet, str) else None
     if spec is not None:
         default_role = unit.profile_role(None if section is None else str(section))
         legs_role = unit.profile_role(legs) if legs is not None else default_role
         rails_role = unit.profile_role(rails) if rails is not None else default_role
+        sells_feet = spec.has_component("foot")
+        stated = _mm(spec.dimension_mm("foot", "height", None)) if sells_feet else None
         if feet is None:
-            # A guard stands on the base it guards; a table on the floor.
-            feet = template == "table" and spec.has_component("foot")
-        foot = (_mm(spec.dimension_mm("foot", "height", 30.0)) or 0.03) if feet else 0.0
+            # A guard stands on the base it guards; a table on the floor — on
+            # the pack's foot where it states how tall that stands, or on
+            # one as tall as the caller says.
+            feet = foot is not None or (template == "table" and stated is not None)
+        if feet and foot is None:
+            if sells_feet and stated is None:
+                raise ValueError(
+                    f"{spec.id}: this pack does not say how tall its feet stand — give foot= "
+                    "(metres from the floor to the legs' lower ends)"
+                )
+            # A pack that sells no feet leaves the room for them: 30 mm under
+            # the legs, and nothing on the bill.
+            foot = stated if stated is not None else 0.03
+        if template == "enclosure":
+            # Bolted to the brackets where the pack sells what that takes:
+            # the tapped bracket, and the sheet in this material.
+            sold = spec.local("panel", "material") if spec.has_component("panel") else None
+            sells = isinstance(sold, dict) and panel_material in (sold.get("values") or ())
+            if panel_mount is None:
+                panel_mount = "bracket" if sells and spec.has_component("bracket_set_tapped") else "slot"
+            if panel_mount == "bracket":
+                grid = spec.local("panel", "width_mm") if sells else None
+                cladding.update(
+                    panel_mount="bracket",
+                    panel_clearance=_mm(spec.rule("panel_clearance_mm", 1.0)) or 0.001,
+                    panel_seat=_mm(spec.rule("panel_seat_mm")),
+                    panel_step=(_mm(grid.get("step")) or 0.0) if isinstance(grid, dict) else 0.0,
+                )
         if top is None and template == "table" and spec.has_component("top"):
             top = _mm(spec.dimension_mm("top", "thickness", 20.0)) or 0.02
         plan = frame_unit_plan(
-            template, size, unit.section(default_role), lower_rails=lower_rails, foot=foot, top=top or 0.0,
-            role=default_role, legs=unit.section(legs_role), rails=unit.section(rails_role),
+            template, size, unit.section(default_role), lower_rails=lower_rails, foot=(foot or 0.0) if feet else 0.0,
+            top=top or 0.0, role=default_role, legs=unit.section(legs_role), rails=unit.section(rails_role),
             legs_role=legs_role, rails_role=rails_role, **cladding,
         )
     else:
         if legs is not None or rails is not None:
             raise ValueError("frame_unit: legs= and rails= name a pack's profiles — give catalog=")
         assert side is not None
-        plan = frame_unit_plan(template, size, side, lower_rails=lower_rails, foot=0.0, top=top or 0.0, **cladding)
-    unit.plan(plan, panel_material=panel_material, door_model=door_model)
+        if template == "enclosure" and panel_mount == "bracket":
+            cladding.update(panel_mount="bracket")
+        plan = frame_unit_plan(
+            template, size, side, lower_rails=lower_rails, foot=foot or 0.0, top=top or 0.0, **cladding,
+        )
+    unit.plan(
+        plan, panel_material=panel_material, door_model=door_model, panel_mount=cladding.get("panel_mount", "slot"),
+        foot_kind=foot_kind,
+    )
+    for tag, kg, spread, ends in frame_loads_declared(loads):
+        unit.load(tag, kg, spread=spread, ends=ends)
     unit.frame("top", (0.0, 0.0, size[2] + (top or 0.0)))
     if unit.model is None:
         w, d, h = (round(v * 1000.0) for v in size)
@@ -2342,7 +2995,155 @@ def frame_unit(
         "height_mm": str(_plain(round(size[2] * 1000.0, 3))),
         **unit.attributes,
     }
+    unit._generator = _record("frame_unit", {**call, "catalog": _pack_arg(spec)})
     return unit.build()
+
+
+_REBUILD = {"frame_unit": frame_unit, "FrameUnit": _frame_unit_replay}
+
+
+# --------------------------------------------------------- fabricated parts
+# What a cell's builder has *made* rather than bought: a base plate, an
+# adapter, a bracket. It has no part number to look up — it has a material,
+# a thickness, a size and, once things are bolted to it, holes. botrail does
+# not draw it (no tolerances, no surface finish, no views); it names it,
+# weighs it and says where its holes are (`bt.assembly.bolt_on`,
+# `bt.assembly.hole_table`), which is what a shop is asked to quote.
+
+#: Nominal densities (kg/m³) for a plate's mass — the figures the JIS mass
+#: tables compute with: JIS H 4000 for the aluminium alloys, 7.85 for steel
+#: (JIS G 3193), JIS G 4304 for the stainless. A material that is not here
+#: needs `density=`; nothing is guessed.
+MATERIALS: dict[str, float] = {
+    "A5052": 2680.0,
+    "A6061": 2700.0,
+    "SS400": 7850.0,
+    "S45C": 7850.0,
+    "SUS304": 7930.0,
+}
+
+
+def fabricate(
+    scene,
+    name: str,
+    *,
+    material: str,
+    kind: Optional[str] = None,
+    finish: Optional[str] = None,
+    model: Optional[str] = None,
+    manufacturer: Optional[str] = None,
+    density: Optional[float] = None,
+    category: Optional[str] = None,
+    description: Optional[str] = None,
+    qty: int = 1,
+    generator: Optional[tuple[str, dict]] = None,
+    **attributes,
+) -> str:
+    """Identifies a *made* part — a plate, an adapter, a bracket — on the
+    obstacle or the group `name`: what it is made of rather than what it is
+    ordered as. The part carries its `material` and `finish`; a box also
+    carries what a plate is specified by, read off the box itself — the
+    `thickness_mm` (its smallest side), `length_mm` and `width_mm` — and
+    its `mass_kg` where the material's density is known (`MATERIALS`, or
+    `density=` in kg/m³).
+
+    The category is `fabricated.plate` for a box and `fabricated` for
+    anything else. The `model` is the drawing number you give it; left
+    out, it is what the part is called and made from (`adapter (A5052
+    t12 190x190)`), so the same plate in two cells of a line is one line
+    of the bill, and two plates that merely share a blank are two. Parts
+    drilled alike under different names want one `model`. Returns the
+    kind it pinned to.
+
+    The holes are not typed in here: they follow from what is bolted to
+    the part ([`bt.assembly.bolt_on`][botrail.assembly.bolt_on]) and are
+    listed by [`bt.assembly.hole_table`][botrail.assembly.hole_table]."""
+    names = scene.obstacle_names
+    is_group = any(_under(other, name) for other in names)
+    if kind is None:
+        if is_group:
+            kind = "group"
+        elif name in names:
+            kind = "obstacle"
+        else:
+            raise ValueError(f"fabricate: {name!r} is not an obstacle or a group of obstacles in this scene")
+    if kind not in ("obstacle", "group"):
+        raise ValueError("fabricate: a made part is an obstacle or a group (kind=)")
+    figures: dict = {"material": material}
+    if finish is not None:
+        figures["finish"] = finish
+    size = scene.obstacle_box(name) if kind == "obstacle" and name in names else None
+    if size is not None:
+        thickness, width, length = sorted(float(v) for v in size)
+        figures.update(
+            thickness_mm=_plain(round(thickness * 1000.0, 3)),
+            length_mm=_plain(round(length * 1000.0, 3)),
+            width_mm=_plain(round(width * 1000.0, 3)),
+        )
+        rho = density if density is not None else MATERIALS.get(material)
+        if rho is not None:
+            figures["mass_kg"] = round(thickness * width * length * float(rho), 3)
+        if model is None:
+            model = (f"{name.rsplit('/', 1)[-1]} ({material} t{figures['thickness_mm']} "
+                     f"{figures['length_mm']}x{figures['width_mm']})")
+    if model is None:
+        model = f"{name.rsplit('/', 1)[-1]} ({material})"
+    return scene.set_part(
+        name, kind=kind, category=category or ("fabricated.plate" if size is not None else "fabricated"),
+        model=model, manufacturer=manufacturer, description=description, qty=qty, generator=generator,
+        **{**figures, **attributes},
+    )
+
+
+def plate(
+    scene,
+    name: str,
+    size: Point3,
+    position: Point3,
+    quaternion=None,
+    *,
+    material: str,
+    finish: Optional[str] = None,
+    model: Optional[str] = None,
+    manufacturer: Optional[str] = None,
+    density: Optional[float] = None,
+    color: Optional[Color] = None,
+    collide: bool = True,
+    description: Optional[str] = None,
+    **attributes,
+) -> Built:
+    """A made plate: a box `size` (metres) with its centre at `position`,
+    identified as a fabricated part ([`fabricate`][botrail.parts.fabricate]
+    — material, thickness, length and width, mass) and drawn as bare
+    metal. `collide=False` keeps it out of the collision check (a spacer
+    under a robot's base, which the base stands on).
+
+        bt.parts.plate(scene, "base/adapter", (0.19, 0.19, 0.012), (0, 0, 0.766), material="A5052")
+        bt.assembly.bolt_on(scene, "base/arm_mount", "arm", onto="base/adapter", pattern=..., fastener=...)
+
+    What is bolted to it decides its holes; the call is recorded, so
+    [`rebuild`][botrail.parts.rebuild] makes it again at another size."""
+    call = {
+        "size": size, "position": position, "quaternion": quaternion, "material": material, "finish": finish,
+        "model": model, "manufacturer": manufacturer, "density": density, "color": color, "collide": collide,
+        "description": description, **attributes,
+    }
+    if min(float(v) for v in size) <= 0:
+        raise ValueError("plate: size must be positive")
+    if color is None:
+        color = ALUMINIUM if material[:1] == "A" and material[1:2].isdigit() else STEEL
+    made = scene.add_box(name, size=size, position=position, quaternion=quaternion, color=color)
+    _finish(scene, made, _MACHINED_METAL)
+    if not collide:
+        scene.set_obstacle_enabled(made, False)
+    fabricate(
+        scene, made, kind="obstacle", material=material, finish=finish, model=model, manufacturer=manufacturer,
+        density=density, description=description, generator=_record("plate", call), **attributes,
+    )
+    return Built(name, obstacles=[made])
+
+
+_REBUILD["plate"] = plate
 
 
 # ------------------------------------------------------------------- cabinet
@@ -3710,6 +4511,8 @@ def photoelectric(
     watch: Optional[list[str]] = None,
     catalog: Optional["CatalogRef"] = None,
     sensing: Optional[str] = None,
+    bracket=None,
+    bracket_side: str = "left",
     model: Optional[str] = None,
     manufacturer: Optional[str] = None,
     color: Color = DARK_STEEL,
@@ -3735,7 +4538,23 @@ def photoelectric(
     takes the maker's dimensions, the BOM row carries the model number and
     mass, and a reflector the maker sells separately is a line of its own.
     A beam longer than the sensing range is refused with the numbers — the
-    same `sensing_range_mm` a requirement check would ask of it."""
+    same `sensing_range_mm` a requirement check would ask of it.
+
+    `bracket=` stands the sensor on its mounting bracket `<name>/bracket`
+    — an angle: an upright the body is screwed to by its side
+    (`bracket_side`, `"left"` or `"right"` of the beam) and a foot turned
+    out from it, whose underside is the seat it is bolted down by — and
+    puts the bracket on the bill: an `item` pack (an id, a directory, or
+    a mapping with `catalog` and the pack's axes) with the maker's
+    figures, or a mapping that names the article (`{"model": ...}`). A
+    through-beam pair takes two, the second at the receiver
+    (`<name>/receiver_bracket`). The angle's figures — `thickness_mm`,
+    `bracket_length_mm` along the beam, `bracket_width_mm` of the foot,
+    `bracket_height_mm`, and `axis_height_mm` from the seat up to the
+    beam — are the pack's, the mapping's, or a plain angle's around the
+    body."""
+    if bracket_side not in ("left", "right"):
+        raise ValueError(f"photoelectric: bracket_side is 'left' or 'right', not {bracket_side!r}")
     spec = None
     params: dict = {}
     if catalog is not None:
@@ -3767,6 +4586,10 @@ def photoelectric(
         limit = params.get("sensing_range_mm", spec.specs().get("sensing_range_mm"))
         limit = None if limit is None or isinstance(limit, str) else float(limit)
         _within_range(spec, span, limit, "the sensing range")
+    # What it stands on is worked out before anything is built: a bracket
+    # a pack does not sell is refused with the scene as it was.
+    holder = _accessory("bracket", bracket, qty=1, parent=name, category="sensor.hardware", derived={},
+                        who="photoelectric")
     # The body looks along the beam: its lens face is at `frm`, the block
     # behind it. On the floor plane, since a sensor is mounted level.
     yaw = math.atan2(yb - ya, xb - xa)
@@ -3783,6 +4606,15 @@ def photoelectric(
             scene.add_box(f"{name}/receiver", size=(depth, width, height),
                           position=(xb + ux * depth / 2, yb + uy * depth / 2, zb), quaternion=q, color=color)
         )
+    if holder is not None:
+        solids = _angle_bracket(holder, depth, width, height, 1.0 if bracket_side == "left" else -1.0)
+        stands = [("bracket", (xa - ux * depth / 2, ya - uy * depth / 2, za))]
+        if method == "through_beam":
+            stands.append(("receiver_bracket", (xb + ux * depth / 2, yb + uy * depth / 2, zb)))
+        for tag, centre in stands:
+            made = compound(scene, f"{name}/{tag}", solids, centre, quaternion=q, color=ZINC, finish=_MACHINED_METAL)
+            built.obstacles.append(made)
+            scene.set_part(made, **holder)
     elif method == "retroreflective":
         plate = [None if spec is None else _mm(spec.dimension_mm("reflector", key))
                  for key in ("thickness", "width", "height")]
@@ -3815,6 +4647,33 @@ def photoelectric(
     return built
 
 
+def _angle_bracket(part: dict, depth: float, width: float, height: float, side: float) -> list:
+    """A sensor's angle bracket as solids about the body's centre (+X the
+    beam, +Z up): an upright against the body's `side` and a foot turned
+    out from it, away from the body. `part` is the bracket's line as
+    `_accessory` made it — its figures where it has them, a plain angle
+    around the body where not — and comes back as the part of the
+    obstacle that carries it."""
+    def figure(key: str, default: float) -> float:
+        value = part.get(key)
+        return default if value is None else float(value) / 1000.0
+
+    thick = figure("thickness_mm", 0.0015)
+    long = figure("bracket_length_mm", depth + 0.009)
+    wide = figure("bracket_width_mm", 0.014)
+    tall = figure("bracket_height_mm", height + 0.008)
+    seat = figure("axis_height_mm", height / 2 + 0.006)
+    if min(thick, long, wide, tall, seat) <= 0 or wide <= thick or tall <= thick:
+        raise ValueError("bracket: its figures must be positive, wider and taller than it is thick")
+    part.pop("parent", None)
+    part["kind"] = "obstacle"
+    inner = side * width / 2                # the face the body is screwed to
+    return [
+        Box((long, thick, tall), (0.0, inner + side * thick / 2, tall / 2 - seat)),
+        Box((long, wide, thick), (0.0, inner + side * wide / 2, thick / 2 - seat)),
+    ]
+
+
 # ---------------------------------------------------------------- proximity
 
 
@@ -3829,6 +4688,7 @@ def proximity(
     watch: Optional[list[str]] = None,
     watch_robot: bool = False,
     catalog: Optional["CatalogRef"] = None,
+    bracket=None,
     model: Optional[str] = None,
     manufacturer: Optional[str] = None,
     color: Color = STEEL,
@@ -3847,7 +4707,15 @@ def proximity(
     M30, `shield`, `output`, `contact`, `connection` …) are chosen by name,
     the sensing range is the model's (`sensing_range_mm`), the barrel takes
     the size the pack lists for the thread (`rules.body_mm_by_size`), and
-    the BOM row carries the model number and mass."""
+    the BOM row carries the model number and mass.
+
+    `bracket=` holds the barrel in a plate `<name>/bracket` it passes
+    through — square to the barrel, `setback_mm` behind the sensing face
+    (a third of the barrel unless given), reaching down to its seat (or
+    out along +X under a barrel that looks up or down) — and puts it on
+    the bill: an `item` pack or a mapping that names the article, as
+    `photoelectric` takes one. Its figures are `thickness_mm`,
+    `bracket_width_mm` and `bracket_height_mm`."""
     spec = None
     params: dict = {}
     if catalog is not None:
@@ -3877,6 +4745,20 @@ def proximity(
     ux, uy, uz = dx / norm, dy / norm, dz / norm
     xa, ya, za = float(frm[0]), float(frm[1]), float(frm[2])
     to = (xa + ux * sensing_range, ya + uy * sensing_range, za + uz * sensing_range)
+    holder = _accessory("bracket", bracket, qty=1, parent=name, category="sensor.hardware", derived={},
+                        who="proximity")
+    plate = None
+    if holder is not None:
+        def figure(key: str, default: float) -> float:
+            value = holder.get(key)
+            return default if value is None else float(value) / 1000.0
+
+        plate = (figure("thickness_mm", 0.003), figure("bracket_width_mm", diameter + 0.018),
+                 figure("bracket_height_mm", diameter + 0.022), figure("setback_mm", length / 3))
+        if min(plate) <= 0:
+            raise ValueError("proximity: the bracket's figures must be positive")
+        holder.pop("parent", None)
+        holder["kind"] = "obstacle"
     built = Built(name)
     centre = (xa - ux * length / 2, ya - uy * length / 2, za - uz * length / 2)
     if abs(uz) > 0.9:
@@ -3887,6 +4769,20 @@ def proximity(
     built.obstacles.append(
         scene.add_box(f"{name}/body", size=size, position=centre, quaternion=q, color=color)
     )
+    if plate is not None:
+        thick, wide, tall, setback = plate
+        # The barrel passes through near one end; the rest reaches the seat.
+        back, off = setback + thick / 2, tall / 2 - diameter / 2 - 0.006
+        if abs(uz) > 0.9:
+            sign = 1.0 if uz > 0 else -1.0
+            made = scene.add_box(f"{name}/bracket", size=(tall, wide, thick),
+                                 position=(xa + off, ya, za - sign * back), color=ZINC)
+        else:
+            made = scene.add_box(f"{name}/bracket", size=(thick, wide, tall),
+                                 position=(xa - ux * back, ya - uy * back, za - off), quaternion=q, color=ZINC)
+        _finish(scene, made, _MACHINED_METAL)
+        built.obstacles.append(made)
+        scene.set_part(made, **holder)
     scene.add_beam_sensor(name, frm=(xa, ya, za), to=to, watch=watch, watch_robot=watch_robot)
     built.sensors.append(name)
     if spec is None:
@@ -5008,21 +5904,183 @@ TOWER_LENS: dict[str, Color] = {
 SOLENOIDS = ("single", "double")
 
 
+def item(
+    scene,
+    name: str,
+    *,
+    catalog: Optional["CatalogRef"] = None,
+    qty: int = 1,
+    parent: Optional[str] = None,
+    model: Optional[str] = None,
+    manufacturer: Optional[str] = None,
+    category: Optional[str] = None,
+    description: Optional[str] = None,
+    **attributes,
+) -> str:
+    """One bought article with **no body in the scene** — a speed
+    controller, a valve, a fitting — as a line of the bill under `name`
+    (an *item*, `set_part(kind="item")`: `parent` is the resident or the
+    group it is bought for and leaves with). Returns `name`.
+
+    With `catalog=` — the id of an `item` spec pack, or a package
+    directory — an article you can order: the pack's axes are chosen by
+    name (`port="R1/8"`, `tube_mm=6`), a combination it does not sell is
+    refused, and the row carries the model number, the mass and the
+    datasheet figures the pack states. Without it the article is what you
+    say it is (`model=`, `manufacturer=`).
+
+    [`cylinder`][botrail.parts.cylinder] calls this for the speed
+    controllers and the valve a cylinder takes."""
+    scene.set_part(name, **_item_part(catalog, qty, parent, model, manufacturer, category, description, attributes))
+    return name
+
+
+def _item_part(catalog, qty: int, parent: Optional[str], model: Optional[str], manufacturer: Optional[str],
+               category: Optional[str], description: Optional[str], attributes: Mapping[str, Any]) -> dict:
+    """What `item` pins, as `set_part` takes it — worked out before
+    anything is written, so an article a pack does not sell is refused
+    with the scene as it was."""
+    if qty < 1:
+        raise ValueError("item: qty must be at least 1")
+    attributes = dict(attributes)
+    if catalog is None:
+        return {"kind": "item", "parent": parent, "qty": int(qty), "category": category,
+                "description": description, **_identity(model, manufacturer, attributes)}
+    from ._spec import Spec
+
+    spec = Spec.load(catalog)
+    spec.expect_generator("item")
+    components = spec.components()
+    if not components:
+        raise ValueError(f"{spec.id}: an item pack needs a component")
+    role = str(components[0].get("role"))
+    params = {key: spec.default(key) for key in spec.params()}
+    for key in [key for key in attributes if key in params]:
+        params[key] = spec.choose(key, attributes.pop(key))
+    return {
+        "kind": "item", "parent": parent, "qty": int(qty),
+        "category": category or spec.category(role, "item"), "catalog": spec.catalog_ref,
+        "manufacturer": manufacturer or spec.manufacturer, "model": model or spec.part_number(role, **params),
+        "description": description or spec.name,
+        **_recorded(spec, params), **_figures_by(spec, params), **_kg(spec.mass_kg(role, **params)), **attributes,
+    }
+
+
+def _figures_by(spec, params: Mapping[str, Any]) -> dict:
+    """The datasheet figures an axis's value changes (`rules.figures_by`:
+    `{actuation: {single: {pressure_min_mpa: 0.15}, double: {…}}}`) — a
+    valve's lowest pressure is its solenoids', not its series'."""
+    out: dict = {}
+    table = spec.rule("figures_by")
+    if not isinstance(table, dict):
+        return out
+    for axis, by_value in table.items():
+        if axis not in params or not isinstance(by_value, dict):
+            continue
+        for value, figures in by_value.items():
+            if _same_value(value, params[axis]) and isinstance(figures, dict):
+                out.update(figures)
+    return out
+
+
+def _same_value(a, b) -> bool:
+    """A manifest's key against a chosen value: YAML through JSON turns
+    the number 20 into the key "20"."""
+    try:
+        return abs(float(a) - float(b)) < 1e-6
+    except (TypeError, ValueError):
+        return str(a) == str(b)
+
+
+def _accessory(what: str, given, *, qty: int, parent: str, category: str,
+               derived: Mapping[str, Any], who: str = "cylinder") -> Optional[dict]:
+    """One accessory line of a unit (`who`: a cylinder, an actuator, a
+    sensor), as `set_part` takes it (`None` where none was asked for).
+    `given` is an `item` pack — an id, a directory, an `(id, revision)`
+    pair, or a mapping with `catalog` and the pack's own axes — or a
+    mapping that names the article itself (`model`, `manufacturer`). What
+    the unit decides (`derived`: the port's thread, the tube, the
+    solenoids) is passed to a pack where it has that axis and the caller
+    did not say otherwise."""
+    if given is None:
+        return None
+    if isinstance(given, Mapping):
+        options = dict(given)
+        ref = options.pop("catalog", None)
+    else:
+        options, ref = {}, given
+    known = {key: options.pop(key, None) for key in ("model", "manufacturer", "description")}
+    if ref is None:
+        if not known["model"]:
+            raise ValueError(f"{who}: {what} is an item pack (catalog=) or a mapping with a model")
+        return _item_part(None, qty, parent, known["model"], known["manufacturer"],
+                          options.pop("category", category), known["description"], options)
+    from ._spec import Spec
+
+    axes = Spec.load(ref).params()
+    for key, value in derived.items():
+        if value is not None and key in axes:
+            options.setdefault(key, value)
+    return _item_part(ref, qty, parent, known["model"], known["manufacturer"], options.pop("category", None),
+                      known["description"], options)
+
+
+def _pinned(given):
+    """An accessory as the cylinder's record keeps it: its pack by the
+    revision it was read at, as the cylinder's own is, so the set made
+    again is the set that was made."""
+    if given is None:
+        return None
+    from ._spec import Spec
+
+    if isinstance(given, Mapping):
+        out = dict(given)
+        if out.get("catalog") is not None:
+            out["catalog"] = _pack_arg(Spec.load(out["catalog"]))
+        return out
+    return _pack_arg(Spec.load(given))
+
+
+def _by_bore(spec, rule: str, bore) -> Any:
+    """A rule a cylinder pack keeps per bore (`{20: …, 25: …}`), read for
+    one — `None` where the pack has no such table."""
+    table = spec.rule(rule)
+    if not isinstance(table, dict) or bore is None:
+        return None
+    return next((value for key, value in table.items() if _same_value(key, bore)), None)
+
+
+# The male thread that screws into a port: a taper into a taper.
+_MALE_THREAD = {"Rc": "R", "NPT": "NPT", "G": "G"}
+
+
 def cylinder(
     scene,
     name: str,
     position: Point3,
     *,
     axis: Point3 = (0.0, 0.0, 1.0),
-    stroke: float = 0.05,
+    stroke: Optional[float] = None,
     time: float = 0.4,
     solenoid: str = "double",
-    bore: float = 0.025,
+    bore: Optional[float] = None,
     body_length: Optional[float] = None,
     pad: Optional[Point3] = None,
     stopper: bool = False,
     extended: bool = False,
     encoder: bool = False,
+    catalog: Optional["CatalogRef"] = None,
+    carries: Sequence[str] = (),
+    stops: tuple[str, str] = ("retracted", "extended"),
+    datum: str = "face",
+    yaw: float = 0.0,
+    lifts: Optional[Point3] = None,
+    lifts_at: Optional[tuple[float, float]] = None,
+    load_kg: Optional[float] = None,
+    friction: Optional[float] = None,
+    tube: Union[float, tuple[float, float, float], None] = None,
+    speed_controller=None,
+    valve=None,
     model: Optional[str] = None,
     manufacturer: Optional[str] = None,
     color: Color = CYLINDER_BODY,
@@ -5030,10 +6088,11 @@ def cylinder(
     **attributes,
 ) -> Built:
     """A pneumatic cylinder: a barrel fixed behind `position` (the rod's
-    exit on the front face), a rod of `stroke` metres that runs out along
-    `axis` in `time` seconds — a linear axis `<name>` with the stops
-    `retracted` (0) and `extended` (`stroke`), each a limit-switch lane
-    `<name>/retracted` / `<name>/extended` — and the valve's coils:
+    exit on the front face), a rod of `stroke` metres (50 mm unless given)
+    that runs out along `axis` in `time` seconds — a linear axis `<name>`
+    with the stops `retracted` (0) and `extended` (`stroke`), each a
+    limit-switch lane `<name>/retracted` / `<name>/extended` — and the
+    valve's coils:
 
     - `solenoid="double"`: `<name>/extend` and `<name>/retract`, one per
       stop; a coil dropped holds the position.
@@ -5049,68 +6108,815 @@ def cylinder(
     `scene.set_obstacle_stopper`), which is what `stopper()` builds.
     `extended=True` authors it out; `encoder=True` records the rod's
     position as the word lane `<name>.encoder`. The rod and the pad ride
-    the axis (never a belt); the barrel is pinned as an
-    `actuator.cylinder` part."""
+    the axis (never a belt), and so does what the rod `carries` — a
+    shutter's leaf, a lifted plate. `stops=("closed", "open")` names the
+    two ends by what they mean for the machine (the lanes are then
+    `<name>/closed` and `<name>/open`). The cylinder is one article, and
+    its part is on the device `<name>` (`actuator.cylinder`) — the barrel
+    and the rod are its body, not a second line of the bill.
+
+    A lift, a stopper or a clamp is set by its working face, not by its
+    body: `datum="plate"` reads `position` as the working face when
+    retracted — the outer face of the pad, of the series' own end plate
+    where there is no pad, of the rod's end where there is neither —
+    whatever the series' rod stands off its front face. `lifts=(x, y, z)`
+    makes a cylinder that points up a lifter: a tray of that size whose
+    floor is the working face (over the rod, or centred on `lifts_at=(x,
+    y)`) takes up the loose part it meets and sets it down again where it
+    took it, with what stands on that part
+    (`scene.add_linear_axis(tray_position=, tray_size=)`) — so the plate
+    may wait under a pallet on its belt.
+
+    With `catalog=` — the id of a cylinder spec pack, or a package
+    directory — a cylinder you can order: `bore` and `stroke` are matched
+    against what the pack sells (its defaults when omitted; a stroke off
+    its grid or over what the bore is made to is refused), the pack's
+    other axes are chosen by name (`mounting="L"`, `cushion="air"`,
+    `switch="M9BW"`), the barrel and the rod take the series' own
+    dimensions — a guided cylinder its block of a body, its guide rods and
+    its own end plate `<name>/plate` (a `pad` is then what is bolted on
+    it), the body's width turned by `yaw` about a vertical axis — a
+    piston speed (`stroke / time`) outside the series' range
+    is refused, and the row carries the model number, the mass, the rod
+    and the port. What comes with a cylinder is counted as it is built,
+    each a line with no body under the cylinder's name:
+
+    - the **auto switches** on its two ends and their mounting brackets
+      (`<name>/switches`, `<name>/switch_brackets`) — the ones the pack
+      lists for the series, so the cylinder itself is ordered with its
+      magnet and without a switch;
+    - `speed_controller=` — one per port (`<name>/speed_controllers`) —
+      and `valve=` (`<name>/valve`): each an `item` pack
+      ([`item`][botrail.parts.item]), or a mapping with `catalog` and
+      the pack's own axes, or a mapping naming the article (`model`,
+      `manufacturer`). A pack is asked for what the cylinder decides —
+      the port's thread (`port`), the tube (`tube_mm`), the solenoids
+      (`actuation`) — and refuses what it does not sell.
+
+    `tube` is the tube from the valve to each port: its outside diameter
+    in millimetres, or `(outside, inside, length_m)`, which also counts
+    its volume in the air the cylinder uses. `load_kg` is what the rod
+    moves and `friction` the coefficient it slides with where it does not
+    hang: what [`bt.pneumatics`][botrail.pneumatics] rates the cylinder
+    against, and nothing the motion reads. The call is recorded, so
+    [`rebuild`][botrail.parts.rebuild] makes it again at another stroke."""
+    call = {
+        "position": position, "axis": axis, "stroke": stroke, "time": time, "solenoid": solenoid, "bore": bore,
+        "body_length": body_length, "pad": pad, "stopper": stopper, "extended": extended, "encoder": encoder,
+        "carries": list(carries), "stops": list(stops), "datum": datum, "yaw": yaw, "lifts": lifts,
+        "lifts_at": lifts_at, "load_kg": load_kg, "friction": friction, "tube": tube,
+        "speed_controller": speed_controller, "valve": valve, "model": model, "manufacturer": manufacturer,
+        "color": color, "category": category, **attributes,
+    }
     if solenoid not in SOLENOIDS:
         raise ValueError(f"cylinder: solenoid must be one of {SOLENOIDS}, not {solenoid!r}")
+    if len(stops) != 2 or stops[0] == stops[1] or not all(isinstance(n, str) and n for n in stops):
+        raise ValueError("cylinder: stops is the two ends' names, (retracted, extended)")
+    if set(stops) & {"extend", "retract"}:
+        raise ValueError("cylinder: `extend` and `retract` are the coils — name the ends something else")
+    if load_kg is not None and load_kg < 0 or friction is not None and friction < 0:
+        raise ValueError("cylinder: load_kg and friction must not be negative")
+    if datum not in ("face", "plate"):
+        raise ValueError(f"cylinder: datum is 'face' or 'plate', not {datum!r}")
+    if lifts is not None and min(float(v) for v in lifts) <= 0:
+        raise ValueError("cylinder: lifts is the tray's size (x, y, z), all positive")
+    tube_od = tube_id = tube_m = None
+    if tube is not None:
+        if isinstance(tube, (int, float)):
+            tube_od = float(tube)
+        else:
+            tube_od, tube_id, tube_m = (float(v) for v in tube)
+            if not 0 < tube_id < tube_od or tube_m <= 0:
+                raise ValueError("cylinder: tube is (outside, inside, length_m), inside under outside")
+        if tube_od <= 0:
+            raise ValueError("cylinder: tube diameter must be positive")
+
+    spec = None
+    params: dict = {}
+    sold: dict = {}          # what the pack states about this bore
+    recorded: dict = {}
+    port = thread = None     # the port's size ("1/8") and its thread ("Rc")
+    tip = 0.01               # the rod's end beyond the front face, retracted
+    rod_r = None
+    barrel_r = None
+    block = None             # a guided cylinder's body section (width, height)
+    own_plate = None         # ... its own end plate (width, height, thickness)
+    guides = None            # ... and its guide rods (diameter, pitch)
+    standard: list = []      # the strokes the bore is stocked in
+    off_list = False         # the stroke is not one of them
+    body_stroke_mm = None    # the standard body a spacer makes the stroke in
+    if catalog is not None:
+        from ._spec import Spec
+
+        spec = Spec.load(catalog)
+        spec.expect_generator("cylinder")
+        params = {key: spec.default(key) for key in spec.params()}
+        for key in [key for key in attributes if key in params]:
+            params[key] = spec.choose(key, attributes.pop(key))
+        if bore is not None and "bore_mm" in params:
+            params["bore_mm"] = spec.choose("bore_mm", round(bore * 1000.0, 3))
+        if "bore_mm" in params:
+            bore = float(params["bore_mm"]) / 1000.0
+        # The stroke is the length the cylinder is ordered by.
+        stroke_mm = spec.choose("length_mm", None if stroke is None else round(stroke * 1000.0, 3), role="cylinder")
+        longest = _by_bore(spec, "stroke_max_mm_by_bore", params.get("bore_mm"))
+        if longest is not None and stroke_mm > float(longest) + 1e-9:
+            raise ValueError(
+                f"{spec.id}: a {_plain(float(stroke_mm))} mm stroke is over the {_plain(float(longest))} mm "
+                f"a {_plain(params['bore_mm'])} mm bore is made to")
+        stroke = float(stroke_mm) / 1000.0
+        sold = _by_bore(spec, "by_bore", params.get("bore_mm")) or {}
+        # The strokes a bore is stocked in: one list, or one per bore.
+        standard = spec.rule("standard_strokes_mm")
+        if isinstance(standard, dict):
+            standard = _by_bore(spec, "standard_strokes_mm", params.get("bore_mm"))
+        standard = [float(v) for v in standard] if isinstance(standard, (list, tuple)) else []
+        off_list = bool(standard) and not any(abs(v - float(stroke_mm)) < 1e-6 for v in standard)
+        # A series that makes the strokes between with a spacer builds
+        # them in the next standard body: that is the body's length and mass.
+        if off_list and spec.rule("intermediate_stroke") == "spacer":
+            longer = [v for v in standard if v > float(stroke_mm)]
+            if longer:
+                body_stroke_mm = min(longer)
+        if sold.get("rod_mm") is not None:
+            rod_r = float(sold["rod_mm"]) / 2000.0
+        if sold.get("barrel_mm") is not None:
+            barrel_r = float(sold["barrel_mm"]) / 2000.0
+        if sold.get("rod_out_mm") is not None:
+            tip = float(sold["rod_out_mm"]) / 1000.0
+        if body_length is None and sold.get("body_mm") is not None:
+            body_length = (float(sold["body_mm"]) + (body_stroke_mm or float(stroke_mm))) / 1000.0
+        if sold.get("block_mm") is not None:
+            block = tuple(float(v) / 1000.0 for v in sold["block_mm"])
+        if sold.get("plate_mm") is not None:
+            own_plate = tuple(float(v) / 1000.0 for v in sold["plate_mm"])
+        guide = _picked(sold, "guide_mm", params.get("bearing"))
+        if guide is not None and sold.get("guide_pitch_mm") is not None:
+            guides = (guide / 1000.0, float(sold["guide_pitch_mm"]) / 1000.0)
+        port = sold.get("port")
+        # A small bore's port may be a plain machine thread, whatever the
+        # series' pipe thread is.
+        thread = sold["port_thread"] if "port_thread" in sold else params.get("port_thread")
+        manufacturer = manufacturer or spec.manufacturer
+        recorded = _recorded(spec, params)
+    stroke = 0.05 if stroke is None else float(stroke)
+    bore = 0.025 if bore is None else float(bore)
     if stroke <= 0 or time <= 0 or bore <= 0:
         raise ValueError("cylinder: stroke, time and bore must be positive")
+    if spec is not None:
+        speeds = spec.rule("piston_speed_mm_s")
+        if isinstance(speeds, dict):
+            speeds = speeds.get(str(params.get("cushion")), speeds.get("default"))
+        if isinstance(speeds, (list, tuple)) and len(speeds) == 2:
+            speed = stroke * 1000.0 / time
+            if not float(speeds[0]) - 1e-9 <= speed <= float(speeds[1]) + 1e-9:
+                raise ValueError(
+                    f"{spec.id}: {_plain(round(stroke * 1000.0, 3))} mm in {time:g} s is {speed:.0f} mm/s — "
+                    f"the piston runs at {_plain(float(speeds[0]))} to {_plain(float(speeds[1]))} mm/s")
+        switch = params.get("switch")
+        fitted = spec.has_component("switch") and switch not in (None, "none")
+        shortest = spec.rule("switch_min_stroke_mm")
+        if fitted and isinstance(shortest, dict) and switch in shortest:
+            if stroke * 1000.0 < float(shortest[switch]) - 1e-9:
+                raise ValueError(
+                    f"{spec.id}: two {switch} switches need a stroke of {_plain(float(shortest[switch]))} mm "
+                    f"or more, not {_plain(round(stroke * 1000.0, 3))}")
+        # What the series allows of a cylinder parts run into: the
+        # bearings that take the shock, and how far the rods may stand out.
+        blocking = spec.rule("stopper")
+        if stopper and isinstance(blocking, dict):
+            for axis_name, allowed in blocking.items():
+                if axis_name in params and isinstance(allowed, (list, tuple)):
+                    if not any(_same_value(v, params[axis_name]) for v in allowed):
+                        raise ValueError(
+                            f"{spec.id}: {axis_name} {params[axis_name]} cannot be used as a stopper "
+                            f"({', '.join(str(v) for v in allowed)} can)")
+            longest_stop = blocking.get("stroke_max_mm_by_bore")
+            if isinstance(longest_stop, dict):
+                limit = next((v for k, v in longest_stop.items() if _same_value(k, params.get("bore_mm"))), None)
+                if limit is not None and stroke * 1000.0 > float(limit) + 1e-9:
+                    raise ValueError(
+                        f"{spec.id}: a {_plain(params['bore_mm'])} mm bore stops parts with a stroke of "
+                        f"{_plain(float(limit))} mm or less, not {_plain(round(stroke * 1000.0, 3))}")
     ax, ay, az = (float(v) for v in axis)
     norm = math.sqrt(ax * ax + ay * ay + az * az)
     if norm <= 0:
         raise ValueError("cylinder: axis must not be zero")
+    if pad is not None and min(float(v) for v in pad) <= 0:
+        raise ValueError("cylinder: pad sizes must be positive")
+    if lifts is not None and az / norm < 0.999:
+        raise ValueError("cylinder: lifts needs a cylinder that points up (a pusher is not a lifter)")
+    for carried in carries:
+        if carried not in scene.obstacle_names:
+            raise ValueError(f"cylinder: carries {carried!r}, which is not an obstacle in the scene")
+    # What the cylinder takes is worked out before anything is built: a
+    # combination a pack does not sell is refused with the scene as it was.
+    took: dict[str, dict] = {}
+    figures: dict = {"bore_mm": round(bore * 1000.0, 1), "stroke_mm": round(stroke * 1000.0, 1), "solenoid": solenoid}
+    identity: dict = {}
+    if spec is not None:
+        if sold.get("rod_mm") is not None:
+            figures["rod_mm"] = float(sold["rod_mm"])
+        if port is not None:
+            figures["port"] = f"{thread or ''}{port}"
+        # A stroke off the standard list is made to order — or, where the
+        # series fits a spacer, made in the next standard body; over the
+        # list, the series' figures are the maker's to confirm.
+        if standard:
+            figures["stroke_standard_max_mm"] = float(max(standard))
+            if off_list:
+                figures["stroke_order"] = "made to order" if body_stroke_mm is None else "spacer"
+                if body_stroke_mm is not None:
+                    figures["stroke_body_mm"] = body_stroke_mm
+        identity = {
+            "category": category if category != "actuator.cylinder" else spec.category("cylinder", category),
+            "catalog": spec.catalog_ref, "manufacturer": manufacturer, "description": spec.name,
+            "model": model or spec.part_number("cylinder", **params, length_mm=_plain(round(stroke * 1000.0, 3))),
+            **recorded, **_figures_by(spec, params), **figures,
+            **_kg(_cylinder_mass(spec, params, body_stroke_mm or stroke * 1000.0)), **attributes,
+        }
+        if fitted:
+            # One switch on each end, and the bracket each sits in.
+            took["switches"] = {
+                "kind": "item", "parent": name, "qty": 2, "catalog": spec.catalog_ref, "manufacturer": manufacturer,
+                "category": spec.category("switch", "sensor.cylinder_switch"),
+                "model": spec.part_number("switch", **params), "description": f"auto switch of {name}",
+            }
+            if spec.has_component("switch_bracket"):
+                took["switch_brackets"] = {
+                    "kind": "item", "parent": name, "qty": 2, "catalog": spec.catalog_ref,
+                    "manufacturer": manufacturer,
+                    "category": spec.category("switch_bracket", "actuator.cylinder.hardware"),
+                    "model": spec.part_number("switch_bracket", **params),
+                    "description": f"auto switch mounting bracket of {name}",
+                }
+    # A double-acting cylinder has two ports whatever valve switches it.
+    ports = 2 if spec is None else int(spec.rule("ports", 2))
+    for key, part in (
+        ("speed_controllers", _accessory(
+            "speed_controller", speed_controller, qty=ports, parent=name, category="pneumatic.speed_controller",
+            derived={"port": port, "thread": _MALE_THREAD.get(str(thread)), "tube_mm": tube_od})),
+        ("valve", _accessory("valve", valve, qty=1, parent=name, category="pneumatic.valve",
+                             derived={"actuation": solenoid, "tube_mm": tube_od})),
+    ):
+        if part is not None:
+            took[key] = part
+    # One article, one line: the part is the device's, as a conveyor's is.
+    # (What it is asked to do — the load, the tube — is in the record,
+    # not on the bill.)
+    record = _record("cylinder", {**call, "catalog": _pack_arg(spec), "speed_controller": _pinned(speed_controller),
+                                  "valve": _pinned(valve)})
+
     ux, uy, uz = ax / norm, ay / norm, az / norm
     x, y, z = (float(v) for v in position)
     length = float(body_length) if body_length is not None else stroke + 0.03
-    rod_r = max(bore * 0.3, 0.004)
+    rod_r = max(bore * 0.3, 0.004) if rod_r is None else rod_r
+    barrel_r = bore / 2 + 0.004 if barrel_r is None else barrel_r
     at = stroke if extended else 0.0
+    upright = abs(uz) > 0.999
+    # What stands on the rod's end: the series' own end plate (a guided
+    # cylinder), then the pad bolted on it. Their outer face is the
+    # working face.
+    plate_t = own_plate[2] if own_plate is not None else 0.0
+    ph = float(pad[2]) if pad is not None else 0.0
+    face = tip + plate_t + ph
+    if datum == "plate":
+        # `position` is the working face: step back to the front face.
+        x, y, z = x - ux * face, y - uy * face, z - uz * face
 
-    def along(d: float) -> Point3:
-        return (x + ux * d, y + uy * d, z + uz * d)
+    def along(d: float, across: float = 0.0) -> Point3:
+        """A point `d` along the axis from the front face, `across` along the body's width."""
+        return (x + ux * d + wx * across, y + uy * d + wy * across, z + uz * d)
 
-    # A cylinder's +Z onto the axis direction.
-    if abs(uz) > 0.999:
+    # A cylinder's +Z onto the axis direction; a box's width across it —
+    # turned by `yaw` where the axis is vertical, level where it is not.
+    if upright:
         q = (0.0, 0.0, 0.0, 1.0) if uz > 0 else (1.0, 0.0, 0.0, 0.0)
+        turn, (wx, wy) = float(yaw), (math.cos(yaw), math.sin(yaw))
     else:
         q = _axis_quat(ux, uy) if abs(uz) < 1e-9 else _axis_quat(ux, uy)
+        turn = math.atan2(uy, ux)
+        wx, wy = -math.sin(turn), math.cos(turn)
+
+    def slab(across: float, deep: float, thick: float) -> tuple[Point3, Optional[tuple]]:
+        """A box `across` the body's width, `deep` the other way and `thick` along the axis."""
+        if upright:
+            return (across, deep, thick), (_yaw_quat(turn) if abs(turn) > 1e-12 else None)
+        return (thick, across, deep), _yaw_quat(turn)
+
     built = Built(name)
-    barrel = scene.add_cylinder(f"{name}/barrel", radius=bore / 2 + 0.004, length=length,
-                                position=along(-length / 2), quaternion=q, color=color)
+    if block is None:
+        barrel = scene.add_cylinder(f"{name}/barrel", radius=barrel_r, length=length,
+                                    position=along(-length / 2), quaternion=q, color=color)
+    else:
+        size, bq = slab(block[0], block[1], length)
+        barrel = scene.add_box(f"{name}/barrel", size=size, position=along(-length / 2), quaternion=bq, color=color)
     _finish(scene, barrel, _MACHINED_METAL)
     built.obstacles.append(barrel)
-    rod = scene.add_cylinder(f"{name}/rod", radius=rod_r, length=stroke + 0.01,
-                             position=along(at + (stroke + 0.01) / 2 - stroke), quaternion=q, color=CYLINDER_ROD)
+    rod = scene.add_cylinder(f"{name}/rod", radius=rod_r, length=stroke + tip,
+                             position=along(at + (stroke + tip) / 2 - stroke), quaternion=q, color=CYLINDER_ROD)
     _finish(scene, rod, _MACHINED_METAL)
     built.obstacles.append(rod)
     objects = [rod]
+    if guides is not None:
+        # A guided cylinder's two guide rods, either side of the piston rod.
+        for tag, side in (("a", -1.0), ("b", 1.0)):
+            guide = scene.add_cylinder(
+                f"{name}/guide_{tag}", radius=guides[0] / 2, length=stroke + tip,
+                position=along(at + (stroke + tip) / 2 - stroke, side * guides[1] / 2), quaternion=q,
+                color=CYLINDER_ROD)
+            _finish(scene, guide, _MACHINED_METAL)
+            built.obstacles.append(guide)
+            objects.append(guide)
+    working = None
+    if own_plate is not None:
+        size, pq = slab(own_plate[0], own_plate[1], plate_t)
+        working = scene.add_box(f"{name}/plate", size=size, position=along(at + tip + plate_t / 2), quaternion=pq,
+                                color=color)
+        _finish(scene, working, _MACHINED_METAL)
+        built.obstacles.append(working)
+        objects.append(working)
     if pad is not None:
-        pw, pd, ph = (float(v) for v in pad)
-        if min(pw, pd, ph) <= 0:
-            raise ValueError("cylinder: pad sizes must be positive")
-        if abs(uz) > 0.999:
-            size, pq = (pw, pd, ph), None
-            centre = along(at + 0.01 + ph / 2)
-        else:
-            size, pq = (ph, pw, pd), _yaw_quat(math.atan2(uy, ux))
-            centre = along(at + 0.01 + ph / 2)
-        plate = scene.add_box(f"{name}/pad", size=size, position=centre, quaternion=pq, color=DARK_STEEL)
-        _finish(scene, plate, _MACHINED_METAL)
-        built.obstacles.append(plate)
-        objects.append(plate)
-        if stopper:
-            scene.set_obstacle_stopper(plate, True)
-    coils = {"extend": "extended", "retract": "retracted"} if solenoid == "double" else {"extend": "extended"}
+        size, pq = slab(float(pad[0]), float(pad[1]), ph)
+        working = scene.add_box(f"{name}/pad", size=size, position=along(at + tip + plate_t + ph / 2),
+                                quaternion=pq, color=DARK_STEEL)
+        _finish(scene, working, _MACHINED_METAL)
+        built.obstacles.append(working)
+        objects.append(working)
+    if stopper and working is not None:
+        scene.set_obstacle_stopper(working, True)
+    objects.extend(carries)
+    inside, outside = stops
+    coils = {"extend": outside, "retract": inside} if solenoid == "double" else {"extend": outside}
+    tray: dict = {}
+    if lifts is not None:
+        # The tray's floor is the working face's top, where the rod is in.
+        cx, cy = (x, y) if lifts_at is None else (float(lifts_at[0]), float(lifts_at[1]))
+        sx, sy, sz = (float(v) for v in lifts)
+        tray = {"tray_position": (cx, cy, z + face + sz / 2), "tray_size": (sx, sy, sz)}
     scene.add_linear_axis(name, objects=objects, axis=(ux, uy, uz), speed=stroke / time, range=(0.0, stroke),
-                          position=at, stops={"retracted": 0.0, "extended": stroke}, coils=coils, encoder=encoder)
+                          position=at, stops={inside: 0.0, outside: stroke}, coils=coils, encoder=encoder, **tray)
     built.devices.append(name)
-    scene.set_part(
-        barrel, kind="obstacle", category=category,
-        **_identity(model, manufacturer, {
-            "bore_mm": round(bore * 1000.0, 1), "stroke_mm": round(stroke * 1000.0, 1),
-            "solenoid": solenoid, **attributes,
-        }),
-    )
+    if spec is None:
+        scene.set_part(name, kind="device", category=category, generator=record,
+                       **_identity(model, manufacturer, {**figures, **attributes}))
+    else:
+        scene.set_part(name, kind="device", qty=1, generator=record, **identity)
+    for key, part in took.items():
+        scene.set_part(f"{name}/{key}", **part)
     return built
+
+
+def _cylinder_mass(spec, params: Mapping[str, Any], stroke_mm: float) -> Optional[float]:
+    """A cylinder's mass the way its catalog tables it: a basic weight by
+    mounting and bore (`rules.mass_basic_kg`) and so much for every 50 mm
+    of stroke (`rules.mass_per_50mm_kg`, by bore) — or, where the catalog
+    weighs every stroke, the row of its table (the component's
+    `mass.table`); a stroke the table does not weigh has no mass."""
+    if isinstance(spec.component("cylinder").get("mass"), dict):
+        try:
+            return spec.mass_kg("cylinder", **params, length_mm=_plain(round(stroke_mm, 3)))
+        except ValueError:
+            return None
+    basic = spec.rule("mass_basic_kg")
+    if isinstance(basic, dict) and "mounting" in params and isinstance(basic.get(str(params["mounting"])), dict):
+        basic = basic[str(params["mounting"])]
+    if not isinstance(basic, dict):
+        return None
+    base = None
+    for key, value in basic.items():
+        try:
+            if abs(float(key) - float(params.get("bore_mm"))) < 1e-6:
+                base = float(value)
+        except (TypeError, ValueError):
+            continue
+    if base is None:
+        return None
+    per = _by_bore(spec, "mass_per_50mm_kg", params.get("bore_mm"))
+    return round(base + (float(per) * stroke_mm / 50.0 if per is not None else 0.0), 3)
+
+
+_REBUILD["cylinder"] = cylinder
+
+
+# ------------------------------------------------------------ linear guides
+
+def _by_size(spec, size) -> dict:
+    """What a pack states about one nominal size (`rules.by_size`)."""
+    table = spec.rule("by_size")
+    if not isinstance(table, dict):
+        return {}
+    for key, row in table.items():
+        if _same_value(key, size) and isinstance(row, dict):
+            return row
+    return {}
+
+
+def _picked(row: Mapping[str, Any], key: str, choice) -> Optional[float]:
+    """A figure of a size's row that one more axis decides: a number, or a
+    table by that axis's value (`block_length_mm: {short: 32, long: 57}`)."""
+    value = row.get(key)
+    if isinstance(value, dict):
+        value = next((v for k, v in value.items() if _same_value(k, choice)), None)
+    return None if value is None else float(value)
+
+
+def linear_guide(
+    scene,
+    name: str,
+    position: Point3,
+    *,
+    axis: Point3 = (1.0, 0.0, 0.0),
+    normal: Point3 = (0.0, 0.0, 1.0),
+    length: Optional[float] = None,
+    blocks: Optional[int] = None,
+    spacing: Optional[float] = None,
+    at: float = 0.0,
+    catalog: Optional["CatalogRef"] = None,
+    rail: Optional[tuple[float, float]] = None,
+    block: Optional[Point3] = None,
+    model: Optional[str] = None,
+    manufacturer: Optional[str] = None,
+    color: Color = DARK_STEEL,
+    category: str = "linear_motion.guide",
+    **attributes,
+) -> Built:
+    """A linear guide: a rail `<name>/rail`, `length` long, from `position`
+    — the middle of its seat at the end the travel is counted from — along
+    `axis`, standing off the seat along `normal`, and `blocks` slide blocks
+    `<name>/block_1`… on it (one unless given), `spacing` apart centre to
+    centre (two block lengths unless given), the first one `at` along the
+    rail from that end.
+    `rail = (width, height)` and `block = (width, length, height)` — the
+    height of the whole, seat to the block's top — are a small 15 mm
+    guide's unless given.
+
+    A guide carries; it does not drive. The blocks are what a table is
+    bolted to, so they go to the axis that moves the table (`cylinder(...,
+    carries=[...])`, `actuator(..., carries=[...])`). How far they can run
+    is the rail's to say: `travel = length - (the blocks' span)`, on the
+    part as `travel_mm`, and `bt.assembly.check_guides(scene)` holds every
+    axis that moves them against it. The guide is one article — a rail
+    with its blocks is ordered as a set — pinned on the group `<name>`
+    (`linear_motion.guide`).
+
+    With `catalog=` — the id of a linear-guide spec pack, or a package
+    directory — a guide you can order: `size` and the pack's other axes
+    (`block_length`, `preload`, `accuracy` …) are chosen by name, the rail
+    and the blocks take that size's sections, a rail longer than the size
+    is made to is refused, a length off the standard list is noted as made
+    to order, and the row carries the set's model number, its load
+    ratings and its mass (blocks and rail by the metre)."""
+    call = {
+        "position": position, "axis": axis, "normal": normal, "length": length, "blocks": blocks,
+        "spacing": spacing, "at": at, "rail": rail, "block": block, "model": model, "manufacturer": manufacturer,
+        "color": color, "category": category, **attributes,
+    }
+    if blocks is not None and int(blocks) < 1:
+        raise ValueError("linear_guide: at least one block")
+    u = _unit(axis, "linear_guide: axis")
+    n = _unit(normal, "linear_guide: normal")
+    if abs(u[0] * n[0] + u[1] * n[1] + u[2] * n[2]) > 1e-6:
+        raise ValueError("linear_guide: normal (seat to block) must be square to axis (the rail)")
+
+    spec = None
+    params: dict = {}
+    row: dict = {}
+    clearance = None         # the block's underside above the seat
+    if catalog is not None:
+        from ._spec import Spec
+
+        spec = Spec.load(catalog)
+        spec.expect_generator("linear_guide")
+        params = {key: spec.default(key) for key in spec.params()}
+        for key in [key for key in attributes if key in params]:
+            params[key] = spec.choose(key, attributes.pop(key))
+        # How many blocks a set is sold with is the pack's to say.
+        if "blocks" in params:
+            if blocks is not None:
+                params["blocks"] = spec.choose("blocks", int(blocks))
+            blocks = int(params["blocks"])
+        row = _by_size(spec, params.get("size"))
+        length_mm = spec.choose("length_mm", None if length is None else round(length * 1000.0, 3), role="guide")
+        for bound, over in (("length_min_mm", False), ("length_max_mm", True)):
+            limit = row.get(bound)
+            if limit is not None and (length_mm > float(limit) + 1e-9 if over else length_mm < float(limit) - 1e-9):
+                raise ValueError(
+                    f"{spec.id}: a size {_plain(params.get('size'))} rail is made "
+                    f"{'up to' if over else 'from'} {_plain(float(limit))} mm, not {_plain(float(length_mm))}")
+        length = float(length_mm) / 1000.0
+        if rail is None and row.get("rail_mm") is not None:
+            rail = tuple(float(v) / 1000.0 for v in row["rail_mm"])
+        long = _picked(row, "block_length_mm", params.get("block_length"))
+        if block is None and None not in (row.get("block_width_mm"), long, row.get("height_mm")):
+            block = (float(row["block_width_mm"]) / 1000.0, long / 1000.0, float(row["height_mm"]) / 1000.0)
+        if row.get("clearance_mm") is not None:
+            clearance = float(row["clearance_mm"]) / 1000.0
+        manufacturer = manufacturer or spec.manufacturer
+    blocks = 1 if blocks is None else int(blocks)
+    length = 0.3 if length is None else float(length)
+    rail_w, rail_h = (0.015, 0.010) if rail is None else (float(v) for v in rail)
+    block_w, block_l, height = (0.032, 0.042, 0.016) if block is None else (float(v) for v in block)
+    clearance = rail_h * 0.4 if clearance is None else clearance
+    if min(length, rail_w, rail_h, block_w, block_l) <= 0 or not clearance < height:
+        raise ValueError("linear_guide: length, rail and block must be positive, the block above the seat")
+    spacing = 2.0 * block_l if spacing is None else float(spacing)
+    if blocks > 1 and spacing < block_l - 1e-9:
+        raise ValueError(
+            f"linear_guide: blocks {_plain(round(block_l * 1000.0, 3))} mm long cannot stand "
+            f"{_plain(round(spacing * 1000.0, 3))} mm apart")
+    span = (blocks - 1) * spacing + block_l
+    travel = length - span
+    if travel < -1e-9:
+        raise ValueError(
+            f"linear_guide: {blocks} block(s) span {_plain(round(span * 1000.0, 3))} mm — "
+            f"more than the {_plain(round(length * 1000.0, 3))} mm rail")
+    at = float(at)
+    if not -1e-9 <= at <= travel + 1e-9:
+        raise ValueError(
+            f"linear_guide: the blocks start {_plain(round(at * 1000.0, 3))} mm along a rail that lets them "
+            f"run 0 to {_plain(round(travel * 1000.0, 3))} mm")
+
+    figures: dict = {
+        "rail_length_mm": round(length * 1000.0, 3), "blocks": blocks, "travel_mm": round(travel * 1000.0, 3),
+    }
+    if spec is None:
+        part = {"category": category, **_identity(model, manufacturer, {**figures, **attributes})}
+    else:
+        choice = params.get("block_length")
+        for key, figure in (("load_dynamic_n", "load_dynamic_n"), ("load_static_n", "load_static_n")):
+            value = _picked(row, key, choice)
+            if value is not None:
+                figures[figure] = value
+        standard = row.get("standard_lengths_mm")
+        if isinstance(standard, (list, tuple)) and standard:
+            if not any(abs(float(v) - length * 1000.0) < 1e-6 for v in standard):
+                figures["length_order"] = "made to order"
+        each, per_m = _picked(row, "block_kg", choice), row.get("rail_kg_per_m")
+        mass = None if each is None or per_m is None else round(blocks * each + float(per_m) * length, 3)
+        part = {
+            "category": category if category != "linear_motion.guide" else spec.category("guide", category),
+            "catalog": spec.catalog_ref, "manufacturer": manufacturer, "description": spec.name,
+            "model": model or spec.part_number(
+                "guide", **{"blocks": blocks, **params}, length_mm=_plain(round(length * 1000.0, 3))),
+            **_recorded(spec, params), **figures, **_kg(mass), **attributes,
+        }
+    record = _record("linear_guide", {**call, "catalog": _pack_arg(spec)})
+
+    x, y, z = (float(v) for v in position)
+    q = _basis_quat(u, n)
+
+    def point(along: float, up: float) -> Point3:
+        return (x + u[0] * along + n[0] * up, y + u[1] * along + n[1] * up, z + u[2] * along + n[2] * up)
+
+    built = Built(name)
+    track = scene.add_box(f"{name}/rail", size=(length, rail_w, rail_h), position=point(length / 2, rail_h / 2),
+                          quaternion=q, color=STEEL)
+    _finish(scene, track, _MACHINED_METAL)
+    built.obstacles.append(track)
+    for i in range(blocks):
+        slide = scene.add_box(
+            f"{name}/block_{i + 1}", size=(block_l, block_w, height - clearance),
+            position=point(at + i * spacing + block_l / 2, (height + clearance) / 2), quaternion=q, color=color)
+        _finish(scene, slide, _MACHINED_METAL)
+        built.obstacles.append(slide)
+    scene.set_part(name, kind="group", qty=1, generator=record, **part)
+    return built
+
+
+_REBUILD["linear_guide"] = linear_guide
+
+
+# ------------------------------------------------- single-axis actuators
+
+ACTUATOR_BODY: Color = (0.70, 0.72, 0.74)
+
+
+def _speed_band(table, stroke_mm: float) -> Optional[tuple[float, float]]:
+    """The speed a lead runs at over a stroke: `[[stroke up to, min, max],
+    …]` in mm and mm/s, the first band the stroke fits — a long screw
+    whips, so the top speed falls as the stroke grows."""
+    if not isinstance(table, (list, tuple)):
+        return None
+    for band in table:
+        if isinstance(band, (list, tuple)) and len(band) == 3 and stroke_mm <= float(band[0]) + 1e-9:
+            return float(band[1]), float(band[2])
+    return None
+
+
+def actuator(
+    scene,
+    name: str,
+    position: Point3,
+    *,
+    axis: Point3 = (1.0, 0.0, 0.0),
+    normal: Point3 = (0.0, 0.0, 1.0),
+    stroke: Optional[float] = None,
+    speed: Optional[float] = None,
+    positions: Optional[Mapping[str, float]] = None,
+    at: Union[str, float] = 0.0,
+    datum: str = "seat",
+    load_kg: Optional[float] = None,
+    carries: Sequence[str] = (),
+    encoder: bool = True,
+    catalog: Optional["CatalogRef"] = None,
+    body: Optional[tuple[float, float]] = None,
+    table: Optional[Point3] = None,
+    model: Optional[str] = None,
+    manufacturer: Optional[str] = None,
+    color: Color = ACTUATOR_BODY,
+    category: str = "actuator.electric",
+    **attributes,
+) -> Built:
+    """A single-axis electric actuator — a slider: guide, screw, motor and
+    table in one body. It lies along `axis` on a seat that faces `normal`,
+    the motor behind the origin; its table `<name>/table` runs `stroke`
+    from the origin at `speed`, and the *device* `<name>` is that linear
+    axis. `position` is the point of the seat under the table's centre at
+    the origin (`datum="seat"`), or the centre of the table's top there
+    (`datum="table"`) — the face a bracket is bolted to.
+
+    `positions` names where it stops, in metres from the origin
+    (`{"load": 0.0, "inspect": 0.12}`; `home` and `end` unless given):
+    `bt.seq.move_to(name, "inspect")` drives there, `<name>/inspect` is
+    the in-position signal a controller reads, and with `encoder` (the
+    default) the position is the word `<name>.encoder`. It stands at `at`
+    — a position's name, or metres. `carries` names what is bolted to the
+    table and moves with it: a bracket, a camera, the blocks of a guide
+    that shares the load. `body = (width, height)` and `table = (length,
+    width, top height from the seat)` are a 58 mm slider's unless given.
+
+    With `catalog=` — the id of an actuator spec pack, or a package
+    directory — an actuator you can order: `size`, `lead` and the pack's
+    other axes (`lock`, `cable`, `controller` …) are chosen by name, the
+    stroke is one the size is made in, the body, motor and table take the
+    size's dimensions, `speed` is held to what that lead runs at over that
+    stroke (the top speed unless given), and a `load_kg` over what the
+    lead carries — lying or standing, by `axis` — is refused with the
+    numbers. More positions than the controller holds are refused too. The
+    row carries the model number — the whole order, cable and controller
+    included where the maker sells them as one — the lead, the speed
+    range, the work load and the mass. One article, one line, on the
+    device (`actuator.electric`)."""
+    call = {
+        "position": position, "axis": axis, "normal": normal, "stroke": stroke, "speed": speed,
+        "positions": None if positions is None else dict(positions), "at": at, "datum": datum, "load_kg": load_kg,
+        "carries": list(carries), "encoder": encoder, "body": body, "table": table, "model": model,
+        "manufacturer": manufacturer, "color": color, "category": category, **attributes,
+    }
+    if datum not in ("seat", "table"):
+        raise ValueError(f"actuator: datum is 'seat' or 'table', not {datum!r}")
+    if load_kg is not None and load_kg < 0:
+        raise ValueError("actuator: load_kg must not be negative")
+    u = _unit(axis, "actuator: axis")
+    n = _unit(normal, "actuator: normal")
+    if abs(u[0] * n[0] + u[1] * n[1] + u[2] * n[2]) > 1e-6:
+        raise ValueError("actuator: normal (seat to table) must be square to axis (the travel)")
+    standing = abs(u[2]) > 0.1      # anything off level holds its load against gravity
+
+    spec = None
+    params: dict = {}
+    row: dict = {}
+    figures: dict = {}
+    origin = None            # the motor-side end of the body to the table's centre at the origin
+    extra = None             # the body's length beyond the stroke
+    motor = None             # the motor section: (length, height from the seat)
+    slowest = fastest = None
+    if catalog is not None:
+        from ._spec import Spec
+
+        spec = Spec.load(catalog)
+        spec.expect_generator("actuator")
+        params = {key: spec.default(key) for key in spec.params()}
+        for key in [key for key in attributes if key in params]:
+            params[key] = spec.choose(key, attributes.pop(key))
+        size, lead = params.get("size"), params.get("lead")
+        row = _by_size(spec, size)
+        stroke_mm = spec.choose("length_mm", None if stroke is None else round(stroke * 1000.0, 3), role="actuator")
+        made = row.get("strokes_mm")
+        if isinstance(made, (list, tuple)) and not any(abs(float(v) - float(stroke_mm)) < 1e-6 for v in made):
+            raise ValueError(
+                f"{spec.id}: size {_plain(size)} is made in strokes of "
+                f"{', '.join(str(_plain(float(v))) for v in made)} mm, not {_plain(float(stroke_mm))}")
+        stroke = float(stroke_mm) / 1000.0
+        lead_mm = _picked(row, "lead_mm", lead)
+        if isinstance(row.get("lead_mm"), dict) and lead_mm is None:
+            raise ValueError(f"{spec.id}: size {_plain(size)} has no lead {lead} ({', '.join(row['lead_mm'])})")
+        if lead_mm is not None:
+            figures["lead_mm"] = lead_mm
+        band = _speed_band((row.get("speed_mm_s") or {}).get(str(lead)), float(stroke_mm))
+        if band is not None:
+            slowest, fastest = band[0] / 1000.0, band[1] / 1000.0
+            figures["speed_min_mm_s"], figures["speed_max_mm_s"] = band
+        loads = (row.get("work_load_kg") or {}).get(str(lead))
+        if isinstance(loads, dict):
+            limit = loads.get("vertical" if standing else "horizontal")
+            if limit is not None:
+                figures["work_load_kg"] = float(limit)
+                if load_kg is not None and load_kg > float(limit) + 1e-9:
+                    raise ValueError(
+                        f"{spec.id}: {load_kg:g} kg is over the {_plain(float(limit))} kg a size {_plain(size)} "
+                        f"lead {lead} carries {'standing' if standing else 'lying'}")
+        if body is None and row.get("body_mm") is not None:
+            body = tuple(float(v) / 1000.0 for v in row["body_mm"])
+        if table is None and row.get("table_mm") is not None:
+            table = tuple(float(v) / 1000.0 for v in row["table_mm"])
+        if row.get("origin_mm") is not None:
+            origin = float(row["origin_mm"]) / 1000.0
+        if row.get("body_extra_mm") is not None:
+            extra = float(row["body_extra_mm"]) / 1000.0
+        length = _picked(row, "motor_mm", params.get("lock"))
+        if length is not None and row.get("height_mm") is not None:
+            motor = (length / 1000.0, float(row["height_mm"]) / 1000.0)
+        manufacturer = manufacturer or spec.manufacturer
+    stroke = 0.2 if stroke is None else float(stroke)
+    body_w, body_h = (0.058, 0.0385) if body is None else (float(v) for v in body)
+    table_l, table_w, top = (0.102, 0.05, 0.048) if table is None else (float(v) for v in table)
+    if min(stroke, body_w, body_h, table_l, table_w) <= 0 or top <= body_h:
+        raise ValueError("actuator: stroke, body and table must be positive, the table's top above the body")
+    origin = table_l / 2 + 0.005 if origin is None else origin
+    extra = table_l + 0.01 if extra is None else extra
+    motor = (0.115, max(top, body_h)) if motor is None else motor
+    if speed is None:
+        speed = fastest if fastest is not None else 0.2
+    speed = float(speed)
+    if speed <= 0:
+        raise ValueError("actuator: speed must be positive")
+    if fastest is not None and not slowest - 1e-9 <= speed <= fastest + 1e-9:
+        raise ValueError(
+            f"{spec.id}: {speed * 1000.0:g} mm/s — a size {_plain(params.get('size'))} lead {params.get('lead')} "
+            f"runs {_plain(slowest * 1000.0)} to {_plain(fastest * 1000.0)} mm/s over "
+            f"{_plain(round(stroke * 1000.0, 3))} mm")
+    stops = {"home": 0.0, "end": stroke} if positions is None else {str(k): float(v) for k, v in positions.items()}
+    if not stops:
+        raise ValueError("actuator: at least one position")
+    for stop, where in stops.items():
+        if not stop or "/" in stop:
+            raise ValueError(f"actuator: a position's name is not empty and has no `/` in it, not {stop!r}")
+        if not -1e-9 <= where <= stroke + 1e-9:
+            raise ValueError(
+                f"actuator: position {stop!r} at {where * 1000.0:g} mm is off the "
+                f"{_plain(round(stroke * 1000.0, 3))} mm stroke")
+    held = None if spec is None else spec.rule("positions_max")
+    if held is not None and len(stops) > int(held):
+        raise ValueError(f"{spec.id}: {len(stops)} positions — its controller holds {int(held)}")
+    if isinstance(at, str):
+        if at not in stops:
+            raise ValueError(f"actuator: at={at!r} is not one of its positions ({', '.join(stops)})")
+        at = stops[at]
+    at = float(at)
+    if not -1e-9 <= at <= stroke + 1e-9:
+        raise ValueError(f"actuator: at={at * 1000.0:g} mm is off the {_plain(round(stroke * 1000.0, 3))} mm stroke")
+    for carried in carries:
+        if carried not in scene.obstacle_names:
+            raise ValueError(f"actuator: carries {carried!r}, which is not an obstacle in the scene")
+
+    figures = {"stroke_mm": round(stroke * 1000.0, 3), **figures}
+    if spec is None:
+        part = {"category": category, **_identity(model, manufacturer, {**figures, **attributes})}
+    else:
+        try:
+            mass = spec.mass_kg("actuator", **params, length_mm=_plain(round(stroke * 1000.0, 3)))
+        except ValueError:
+            mass = None         # a stroke the pack does not weigh has no mass
+        added = _picked(row, "lock_kg", params.get("lock"))
+        if mass is not None and added is not None:
+            mass = round(mass + added, 3)
+        part = {
+            "category": category if category != "actuator.electric" else spec.category("actuator", category),
+            "catalog": spec.catalog_ref, "manufacturer": manufacturer, "description": spec.name,
+            "model": model or spec.part_number(
+                "actuator", **params, length_mm=_plain(round(stroke * 1000.0, 3))),
+            **_recorded(spec, params), **figures, **_kg(mass), **attributes,
+        }
+    record = _record("actuator", {**call, "catalog": _pack_arg(spec)})
+
+    x, y, z = (float(v) for v in position)
+    if datum == "table":
+        x, y, z = x - n[0] * top, y - n[1] * top, z - n[2] * top
+    q = _basis_quat(u, n)
+
+    def point(along: float, up: float) -> Point3:
+        return (x + u[0] * along + n[0] * up, y + u[1] * along + n[1] * up, z + u[2] * along + n[2] * up)
+
+    built = Built(name)
+    housing = scene.add_box(f"{name}/body", size=(stroke + extra, body_w, body_h),
+                            position=point((stroke + extra) / 2 - origin, body_h / 2), quaternion=q, color=color)
+    drive = scene.add_box(f"{name}/motor", size=(motor[0], body_w, motor[1]),
+                          position=point(-origin - motor[0] / 2, motor[1] / 2), quaternion=q, color=MOTOR)
+    slide = scene.add_box(f"{name}/table", size=(table_l, table_w, top - body_h),
+                          position=point(at, (top + body_h) / 2), quaternion=q, color=DARK_STEEL)
+    for made in (housing, drive, slide):
+        _finish(scene, made, _MACHINED_METAL)
+        built.obstacles.append(made)
+    scene.add_linear_axis(name, objects=[slide, *carries], axis=u, speed=speed, range=(0.0, stroke), position=at,
+                          stops=stops, encoder=encoder)
+    built.devices.append(name)
+    scene.set_part(name, kind="device", qty=1, generator=record, **part)
+    return built
+
+
+_REBUILD["actuator"] = actuator
 
 
 def stopper(
@@ -5135,16 +6941,11 @@ def stopper(
     name, "extended")` raises, `"retracted"` lowers, and `<name>/extended` /
     `<name>/retracted` are its switches. `raised=True` authors it up. The
     rest is `cylinder()`'s (`bore`, `encoder`, `model`, …)."""
-    bw, bd, bh = (float(v) for v in blade)
-    x, y, z = (float(v) for v in position)
     kw.setdefault("category", "actuator.stopper")
-    built = cylinder(
-        scene, name, (x, y, z - bh - 0.01), axis=(0.0, 0.0, 1.0), stroke=stroke, time=time,
-        solenoid=solenoid, pad=(bw, bd, bh), stopper=True, extended=raised, **kw,
+    return cylinder(
+        scene, name, position, axis=(0.0, 0.0, 1.0), stroke=stroke, time=time, solenoid=solenoid,
+        pad=tuple(float(v) for v in blade), datum="plate", yaw=yaw, stopper=True, extended=raised, **kw,
     )
-    if abs(yaw) > 1e-12:
-        scene.set_obstacle_pose(f"{name}/pad", scene.obstacle_pose(f"{name}/pad")[0], _yaw_quat(yaw))
-    return built
 
 
 def tower_lamp(
@@ -8742,7 +10543,7 @@ def simready(
     for made in names:
         pos, quat = scene.obstacle_pose(made)
         scene.set_obstacle_pose(made, *placed(pos, quat))
-    for frame in [f for f in scene.frames if f.startswith(name + "/")]:
+    for frame in [f for f in scene.frames if _under(f, name)]:
         pos, quat = scene.frame(frame)
         scene.remove_frame(frame)
         scene.add_frame(frame, *placed(pos, quat))
@@ -9050,6 +10851,62 @@ def bolt(
     come from the pack, `length` (metres) and `property_class` are matched
     against what it sells (its defaults when omitted), and the row carries
     the article number and the mass the pack states."""
+    thread, length, head_diameter, head_height, identity = _screw(
+        "bolt", catalog, thread, length, head_diameter, head_height, model, manufacturer, standard,
+        property_class, mass_kg, attributes,
+    )
+    made = compound(
+        scene, name,
+        [Cylinder(thread / 2, length), Cylinder(head_diameter / 2, head_height, at=(0.0, 0.0, length))],
+        position, quaternion=quaternion, color=color, finish=_MACHINED_METAL, segments=24,
+    )
+    scene.set_part(made, kind="obstacle", **identity)
+    return made
+
+
+def screws(
+    scene,
+    name: str,
+    qty: int,
+    *,
+    parent: Optional[str] = None,
+    thread: Optional[float] = None,
+    length: Optional[float] = None,
+    head_diameter: Optional[float] = None,
+    head_height: Optional[float] = None,
+    catalog: Optional["CatalogRef"] = None,
+    model: Optional[str] = None,
+    manufacturer: Optional[str] = None,
+    standard: Optional[str] = None,
+    property_class: Optional[str] = None,
+    mass_kg: Optional[float] = None,
+    generator: Optional[tuple[str, dict]] = None,
+    **attributes,
+) -> str:
+    """`qty` screws as one line of the bill and **no body in the scene** —
+    the screws a cell is built with (the arm's on its plate, a fixture's
+    on the table), which nobody picks and nothing collides with. The
+    identity is the one [`bolt`][botrail.parts.bolt] gives a screw that
+    stands in the scene — the same figures, or the same `catalog=` pack —
+    so both merge into one line. An *item* (`set_part(kind="item")`):
+    `parent` is the unit it is bought for and leaves with.
+
+    [`bt.assembly.bolt_on`][botrail.assembly.bolt_on] calls this for the
+    joint it declares."""
+    if qty < 1:
+        raise ValueError("screws: qty must be at least 1")
+    *_envelope, identity = _screw(
+        "screws", catalog, thread, length, head_diameter, head_height, model, manufacturer, standard,
+        property_class, mass_kg, attributes,
+    )
+    return scene.set_part(name, kind="item", parent=parent, qty=int(qty), generator=generator, **identity)
+
+
+def _screw(what, catalog, thread, length, head_diameter, head_height, model, manufacturer, standard,
+           property_class, mass_kg, attributes: dict) -> tuple[float, float, float, float, dict]:
+    """A screw's envelope (metres) and the identity it goes on the bill
+    with: from the figures given or, with `catalog`, from a fastener pack."""
+    attributes = dict(attributes)
     spec = None
     params: dict = {}
     if catalog is not None:
@@ -9080,14 +10937,9 @@ def bolt(
         mass_kg = mass_kg if mass_kg is not None else spec.mass_kg("screw", **params)
         model = model or spec.part_number("screw", **params)
     if None in (thread, length, head_diameter, head_height):
-        raise ValueError("bolt: thread, length, head_diameter and head_height are needed (or a catalog= that sizes them)")
+        raise ValueError(f"{what}: thread, length, head_diameter and head_height are needed (or a catalog= that sizes them)")
     if min(thread, length, head_diameter, head_height) <= 0:
-        raise ValueError("bolt: thread, length, head_diameter and head_height must be positive")
-    made = compound(
-        scene, name,
-        [Cylinder(thread / 2, length), Cylinder(head_diameter / 2, head_height, at=(0.0, 0.0, length))],
-        position, quaternion=quaternion, color=color, finish=_MACHINED_METAL, segments=24,
-    )
+        raise ValueError(f"{what}: thread, length, head_diameter and head_height must be positive")
     figures: dict = {
         "thread_mm": round(thread * 1e3, 2),
         "length_mm": round(length * 1e3, 2),
@@ -9099,17 +10951,15 @@ def bolt(
     if property_class is not None:
         figures["property_class"] = property_class
     if spec is None:
-        scene.set_part(
-            made, kind="obstacle", category="fastener",
-            **_identity(model, manufacturer, {**figures, **_kg(mass_kg), **attributes}),
-        )
-        return made
-    scene.set_part(
-        made, kind="obstacle", category=spec.category("screw", "fastener"), qty=1,
-        catalog=spec.catalog_ref, manufacturer=manufacturer, model=model, description=spec.name,
-        **{**figures, **_kg(mass_kg), **attributes},
-    )
-    return made
+        identity = {"category": "fastener",
+                    **_identity(model, manufacturer, {**figures, **_kg(mass_kg), **attributes})}
+    else:
+        identity = {
+            "category": spec.category("screw", "fastener"), "catalog": spec.catalog_ref,
+            "manufacturer": manufacturer, "model": model, "description": spec.name,
+            **figures, **_kg(mass_kg), **attributes,
+        }
+    return thread, length, head_diameter, head_height, identity
 
 
 @dataclass

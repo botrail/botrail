@@ -1471,7 +1471,50 @@ fn part_entry_dict(py: Python<'_>, entry: &botrail_scene::part::PartEntry) -> Py
     let d = part_dict(py, &entry.part)?;
     d.set_item("target", entry.target.clone())?;
     d.set_item("kind", entry.kind.as_str())?;
+    d.set_item("parent", entry.parent.clone())?;
+    match &entry.generator {
+        Some(generator) => {
+            let g = PyDict::new(py);
+            g.set_item("name", generator.name.clone())?;
+            let args = serde_json::Value::Object(generator.args.clone());
+            g.set_item("args", json_to_py(py, &args)?)?;
+            d.set_item("generator", g)?;
+        }
+        None => d.set_item("generator", py.None())?,
+    }
     Ok(d.into_any().unbind())
+}
+
+/// A generator's record from Python: `(name, args)`, the arguments a dict
+/// of plain JSON values (what `json.dumps` takes — numbers, strings,
+/// bools, `None`, lists and dicts of those).
+fn part_generator(value: &Bound<'_, PyAny>) -> PyResult<botrail_scene::part::PartGenerator> {
+    let (name, args): (String, Bound<'_, PyDict>) = value.extract().map_err(|_| {
+        PyValueError::new_err(
+            "set_part: generator must be (name, args) — the generator's name and a dict of \
+             its arguments",
+        )
+    })?;
+    let py = value.py();
+    let options = PyDict::new(py);
+    options.set_item("allow_nan", false)?;
+    let json: String = py
+        .import("json")?
+        .call_method("dumps", (args,), Some(&options))
+        .map_err(|e| {
+            PyValueError::new_err(format!(
+                "set_part: generator {name:?}: its arguments must be plain JSON values ({e})"
+            ))
+        })?
+        .extract()?;
+    match serde_json::from_str(&json) {
+        Ok(serde_json::Value::Object(args)) => {
+            Ok(botrail_scene::part::PartGenerator { name, args })
+        }
+        _ => Err(PyValueError::new_err(format!(
+            "set_part: generator {name:?}: its arguments must be a dict keyed by strings"
+        ))),
+    }
 }
 
 /// A serde_json value as the matching Python object (dicts, lists,
@@ -1517,6 +1560,9 @@ fn json_to_py(py: Python<'_>, value: &serde_json::Value) -> PyResult<PyObject> {
 
 fn bom_row_dict(py: Python<'_>, row: &botrail_scene::part::BomRow) -> PyResult<PyObject> {
     let d = PyDict::new(py);
+    if let Some(unit) = &row.unit {
+        d.set_item("unit", unit.clone())?;
+    }
     d.set_item("category", row.category.clone())?;
     d.set_item("names", row.names.clone())?;
     d.set_item("manufacturer", row.manufacturer.clone())?;
@@ -2997,6 +3043,16 @@ impl Scene {
             .ok_or_else(|| PyValueError::new_err(format!("unknown obstacle `{name}`")))
     }
 
+    /// The size `(x, y, z)` of a box obstacle in its own frame (metres),
+    /// or `None` when the obstacle is not a box. With `obstacle_pose`
+    /// this is the plate itself rather than its world bounds: what a
+    /// hole table is laid out in (`bt.assembly.hole_table`).
+    fn obstacle_box(&self, name: &str) -> PyResult<Option<[f64; 3]>> {
+        self.hub
+            .obstacle_box(name)
+            .ok_or_else(|| PyValueError::new_err(format!("unknown obstacle `{name}`")))
+    }
+
     /// Renames a robot instance, returning the name it actually got (a
     /// name already taken is uniquified). Sequence actions, `robot_done`
     /// conditions and a zone sensor's watch list follow the robot, so a
@@ -4306,7 +4362,19 @@ impl Scene {
     /// switch of the stop the step sent it to. `encoder=True` records the
     /// actual position as the word lane `<name>.encoder` (REAL), derived
     /// as a feedback word for the controller that positions the axis.
-    #[pyo3(signature = (name, objects, axis, speed, range, position = 0.0, stops = None, coils = None, encoder = false))]
+    ///
+    /// `tray_position` and `tray_size` make the axis a lifter: an upright
+    /// box in the world, authored where it stands at `position = 0`,
+    /// that rides the axis. Its floor is a seat: of the loose parts whose
+    /// origin lies in the box, the lowest rises with the floor once the
+    /// floor reaches its underside and is set down again at the height
+    /// it was taken from — so a plate that starts below a pallet picks
+    /// it up on the way, two lifters under one pallet do not move it
+    /// twice, and the pallet is back on its belt when they are down. The
+    /// rest of the box rides that part (the workpiece on the pallet),
+    /// and a conveyor does not carry what is held up. The axis must
+    /// point up.
+    #[pyo3(signature = (name, objects, axis, speed, range, position = 0.0, stops = None, coils = None, encoder = false, tray_position = None, tray_size = None))]
     #[allow(clippy::too_many_arguments)]
     fn add_linear_axis(
         &self,
@@ -4319,9 +4387,35 @@ impl Scene {
         stops: Option<std::collections::BTreeMap<String, f64>>,
         coils: Option<std::collections::BTreeMap<String, String>>,
         encoder: bool,
+        tray_position: Option<[f64; 3]>,
+        tray_size: Option<[f64; 3]>,
     ) -> PyResult<()> {
         let axis = nalgebra::Unit::try_new(nalgebra::Vector3::new(axis[0], axis[1], axis[2]), 1e-9)
             .ok_or_else(|| PyValueError::new_err("axis must be a nonzero vector"))?;
+        let tray = match (tray_position, tray_size) {
+            (Some(at), Some(size)) => {
+                if !size.iter().all(|v| v.is_finite() && *v > 0.0) {
+                    return Err(PyValueError::new_err(format!(
+                        "tray_size must be positive, got {size:?}"
+                    )));
+                }
+                if axis.z < 0.999 {
+                    return Err(PyValueError::new_err(
+                        "a tray lifts what it meets: the axis must point up (a pusher is not a lifter)",
+                    ));
+                }
+                Some((
+                    nalgebra::Isometry3::translation(at[0], at[1], at[2]),
+                    nalgebra::Vector3::new(size[0], size[1], size[2]),
+                ))
+            }
+            (None, None) => None,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "a tray takes both tray_position and tray_size",
+                ))
+            }
+        };
         if !(speed.is_finite() && speed > 0.0) {
             return Err(PyValueError::new_err(format!(
                 "speed must be positive, got {speed}"
@@ -4383,6 +4477,7 @@ impl Scene {
                 stops: named,
                 coils: coil_list,
                 encoder,
+                tray,
             },
         });
         Ok(())
@@ -4458,10 +4553,10 @@ impl Scene {
                 members.push(entry.clone());
                 continue;
             }
-            let prefix = format!("{}/", entry.trim_end_matches('/'));
+            let group = entry.trim_end_matches('/');
             let hits: Vec<String> = known
                 .iter()
-                .filter(|n| n.starts_with(&prefix))
+                .filter(|n| botrail_scene::name_under(n, group))
                 .cloned()
                 .collect();
             if hits.is_empty() {
@@ -4760,10 +4855,10 @@ impl Scene {
                 members.push(entry.clone());
                 continue;
             }
-            let prefix = format!("{}/", entry.trim_end_matches('/'));
+            let group = entry.trim_end_matches('/');
             let hits: Vec<String> = known
                 .iter()
-                .filter(|n| n.starts_with(&prefix))
+                .filter(|n| botrail_scene::name_under(n, group))
                 .cloned()
                 .collect();
             if hits.is_empty() {
@@ -5235,9 +5330,24 @@ impl Scene {
     /// name spaces. Re-pinning replaces. Returns the kind resolved. The
     /// BOM (`bom()`) is derived from these plus the catalog identity of
     /// robots and tools.
+    ///
+    /// `kind="item"` pins to nothing: it adds an *item*, an article that
+    /// is bought but has no body in the scene (bolts, a fitting, a part
+    /// inside an imported assembly), under `name` — which places it: its
+    /// unit is the name's prefix (`guard/hardware/bolts`). `parent=` names
+    /// the resident or group it belongs to, an ancestor of its name; the
+    /// item leaves the bill when its parent leaves the scene, and without
+    /// one it stands until `remove_part`. A name that already stands for
+    /// a resident or group is refused — pin the part to that.
+    ///
+    /// `generator=(name, args)` records how the target was made — the
+    /// generator and a dict of its arguments (plain JSON values) — which
+    /// `bt.parts.rebuild` reads. It is kept through a re-pin and shown in
+    /// no table.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (name, *, kind = None, catalog = None, manufacturer = None, model = None,
-        category = None, description = None, qty = 1, attributes = None, **extra))]
+        category = None, description = None, qty = 1, attributes = None, parent = None,
+        generator = None, **extra))]
     fn set_part(
         &self,
         name: &str,
@@ -5249,6 +5359,8 @@ impl Scene {
         description: Option<String>,
         qty: u32,
         attributes: Option<Bound<'_, PyDict>>,
+        parent: Option<String>,
+        generator: Option<Bound<'_, PyAny>>,
         extra: Option<Bound<'_, PyDict>>,
     ) -> PyResult<String> {
         use botrail_scene::part::{CatalogRef, Part, PartTargetKind};
@@ -5257,10 +5369,17 @@ impl Scene {
             Some(text) => Some(PartTargetKind::parse(text).ok_or_else(|| {
                 PyValueError::new_err(format!(
                     "set_part: unknown kind {text:?} — use \"robot\", \"tool\", \"device\", \
-                     \"sensor\", \"io_node\", \"obstacle\" or \"group\""
+                     \"sensor\", \"camera\", \"lidar\", \"io_node\", \"route\", \
+                     \"obstacle\", \"group\" or \"item\""
                 ))
             })?),
         };
+        if parent.is_some() && kind != Some(PartTargetKind::Item) {
+            return Err(PyValueError::new_err(
+                "set_part: parent= is an item's — pass kind=\"item\"",
+            ));
+        }
+        let generator = generator.as_ref().map(part_generator).transpose()?;
         let catalog = match catalog {
             None => None,
             Some(value) => Some(if let Ok(text) = value.extract::<String>() {
@@ -5291,10 +5410,20 @@ impl Scene {
                     .insert(key.clone(), part_attr(&key, &value)?);
             }
         }
-        self.hub
-            .set_part(name, kind, part)
-            .map(|k| k.as_str().to_string())
-            .map_err(scene_err)
+        let kind = if kind == Some(PartTargetKind::Item) {
+            self.hub
+                .set_item(name, parent.as_deref(), part)
+                .map_err(scene_err)?;
+            PartTargetKind::Item
+        } else {
+            self.hub.set_part(name, kind, part).map_err(scene_err)?
+        };
+        if generator.is_some() {
+            self.hub
+                .set_part_generator(name, Some(kind), generator)
+                .map_err(scene_err)?;
+        }
+        Ok(kind.as_str().to_string())
     }
 
     /// Unpins the part on `name`.
@@ -5304,7 +5433,8 @@ impl Scene {
 
     /// The part pinned to `name` as a dict (`target`, `kind`, `catalog`,
     /// `manufacturer`, `model`, `category`, `description`, `qty`,
-    /// `attributes`), or `None`.
+    /// `attributes`, an item's `parent`, and `generator` — `{"name",
+    /// "args"}` where a generator recorded itself), or `None`.
     fn part(&self, py: Python<'_>, name: &str) -> PyResult<Option<PyObject>> {
         self.hub
             .part(name)
@@ -5326,19 +5456,47 @@ impl Scene {
     /// controller every arm needs (`<robot>/controller`, until a
     /// `robot_controller` node declares it), conveyors / axes / vehicles,
     /// sensors and I/O nodes — each listed whether or not it has been
-    /// identified — plus every obstacle or group a part was pinned to.
-    /// Identical products merge into one row with the quantity summed.
-    fn bom(&self) -> Bom {
-        Bom {
-            inner: self.hub.bom(),
-        }
+    /// identified — plus every obstacle or group a part was pinned to and
+    /// every item. Identical products merge into one row with the
+    /// quantity summed.
+    ///
+    /// `group_by="unit"` lays the same bill out by unit instead: every
+    /// line under the unit its name starts with (the first `depth`
+    /// segments — `guard` for `guard/hardware/bolts`; a robot is its own
+    /// unit, its tools and controller under it), identical products
+    /// merged within a unit only. Each row then carries `unit`, and the
+    /// tables lead with that column.
+    #[pyo3(signature = (group_by = None, depth = 1))]
+    fn bom(&self, group_by: Option<&str>, depth: usize) -> PyResult<Bom> {
+        let inner = match group_by {
+            None => self.hub.bom(),
+            Some("unit") => {
+                if depth == 0 {
+                    return Err(PyValueError::new_err("bom: depth must be at least 1"));
+                }
+                self.hub.bom_by_unit(depth)
+            }
+            Some(other) => {
+                return Err(PyValueError::new_err(format!(
+                    "bom: unknown group_by {other:?} — use \"unit\""
+                )))
+            }
+        };
+        Ok(Bom { inner })
     }
 
     /// Writes the BOM to `path`; the format follows the extension
     /// (`.csv`, `.md`, `.json`) unless `format` says otherwise.
-    #[pyo3(signature = (path, format = None))]
-    fn export_bom(&self, path: PathBuf, format: Option<&str>) -> PyResult<()> {
-        self.bom().save(path, format)
+    /// `group_by` / `depth` are `bom()`'s.
+    #[pyo3(signature = (path, format = None, group_by = None, depth = 1))]
+    fn export_bom(
+        &self,
+        path: PathBuf,
+        format: Option<&str>,
+        group_by: Option<&str>,
+        depth: usize,
+    ) -> PyResult<()> {
+        self.bom(group_by, depth)?.save(path, format)
     }
 
     // ------------------------------------------------------- PLCopen XML
@@ -13958,7 +14116,7 @@ impl CellReport {
 }
 
 /// The bill of materials `Scene.bom()` derives — one row per distinct
-/// product, in scene order.
+/// product, in scene order (per unit and product with `group_by="unit"`).
 #[pyclass(frozen, module = "botrail._core")]
 #[derive(Clone)]
 struct Bom {
@@ -13969,7 +14127,9 @@ struct Bom {
 impl Bom {
     /// The rows as dicts: `category`, `names` (the residents the row
     /// stands for), `manufacturer`, `model`, `catalog` (`id@revision`),
-    /// `qty`, `description`, `attributes`.
+    /// `qty`, `description`, `attributes`, `targets` (the `kind` and
+    /// `name` behind each of `names`) — and `unit` in a bill laid out by
+    /// unit (`scene.bom(group_by="unit")`).
     #[getter]
     fn rows(&self, py: Python<'_>) -> PyResult<Vec<PyObject>> {
         self.inner

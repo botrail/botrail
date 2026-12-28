@@ -43,13 +43,29 @@ against the hole's bottom, and the checks a driver has to pass — its
 torque range, its bit, its stroke. `Fastener` figures for ISO 4762 socket
 head cap screws are tabled (`iso4762`), with the ISO 898-1 reference
 torque at μ = 0.14 as a ceiling, never as the joint's own value.
+
+A cell is also *built* with bolted joints nobody programs: the arm on its
+plate, a fixture on the table. `bolt_on` declares one of those from the
+mounted part's hole pattern alone — the plate's side of it is derived
+(tapped where the screws end, drilled through what they pass) — counts
+its screws as one line of the bill with no body in the scene, and leaves
+the joint on that line's record, so `joints(scene)` finds it again in a
+cell opened from a project file. From the joints a made part takes part
+in comes its hole table (`hole_table`) and the sheet a shop is sent
+(`export_fabrication_sheet`):
+
+    bt.parts.plate(scene, "base/adapter", (0.19, 0.19, 0.012), at, material="A5052")
+    bt.assembly.bolt_on(scene, "base/arm_mount", "arm", onto="base/adapter",
+                        pattern=ARM_BASE, fastener=bt.assembly.iso4762(8, 25),
+                        grip_mm=16.0, torque_nm=20.0, min_engagement_mm=8.0)
+    bt.assembly.hole_table(scene, "base/adapter")     # 4 x M8 threaded, where the arm stands
 """
 
 from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional, Union
 
@@ -57,6 +73,7 @@ from . import parts, seq
 from .select import Finding
 
 __all__ = [
+    "CLEARANCE_MM",
     "ISO_4762",
     "TORQUE_REF_NM",
     "BoltPattern",
@@ -67,14 +84,24 @@ __all__ = [
     "Joint",
     "Locator",
     "Placement",
+    "bolt_on",
     "check",
+    "check_frames",
+    "check_guides",
+    "check_joints",
     "driver",
+    "export_fabrication_sheet",
     "export_sheet",
+    "fabrication_section",
     "fasten",
     "fastening_report",
     "fit_report",
+    "frame_loads",
+    "hole_table",
     "iso4762",
     "joint",
+    "joints",
+    "pattern_of",
     "place",
     "report_section",
     "rundown_s",
@@ -106,6 +133,11 @@ TORQUE_REF_NM: dict[str, dict[int, float]] = {
     "8.8": {3: 1.37, 4: 3.1, 5: 6.15, 6: 10.5, 8: 26.0, 10: 51.0, 12: 89.0},
     "10.9": {3: 1.92, 4: 4.4, 5: 8.65, 6: 15.0, 8: 36.0, 10: 72.0, 12: 125.0},
 }
+
+#: Clearance holes for metric screws, ISO 273 (JIS B 1001) medium series:
+#: thread → hole diameter, millimetres — what a plate a screw passes through
+#: is drilled to where the joint states no diameter of its own.
+CLEARANCE_MM: dict[int, float] = {3: 3.4, 4: 4.5, 5: 5.5, 6: 6.6, 8: 9.0, 10: 11.0, 12: 13.5}
 
 _STEEL_KG_PER_M3 = 7850.0
 
@@ -179,6 +211,26 @@ class Fastener:
             manufacturer=manufacturer, standard=self.head_standard,
             property_class=self.property_class, mass_kg=self.mass_kg,
             pitch_mm=self.pitch_mm, drive_s_mm=self.drive_s_mm, **attributes,
+        )
+
+    def item(self, scene, name: str, qty: int, *, parent: Optional[str] = None,
+             manufacturer: Optional[str] = None, generator=None, **attributes) -> str:
+        """`qty` of the screw as one line of the bill and no body in the
+        scene (`bt.parts.screws`) — the identity `place` gives a screw
+        that stands there, so both merge into one line."""
+        if self.catalog is not None:
+            return parts.screws(
+                scene, name, qty, parent=parent,
+                catalog=self.source if self.source is not None else self.catalog,
+                length=self.length_m, property_class=self.property_class,
+                manufacturer=manufacturer, generator=generator, **attributes,
+            )
+        return parts.screws(
+            scene, name, qty, parent=parent, thread=self.thread_mm / 1000.0, length=self.length_m,
+            head_diameter=self.head_dk_mm / 1000.0, head_height=self.head_m, model=self.model_name,
+            manufacturer=manufacturer, standard=self.head_standard,
+            property_class=self.property_class, mass_kg=self.mass_kg,
+            pitch_mm=self.pitch_mm, drive_s_mm=self.drive_s_mm, generator=generator, **attributes,
         )
 
     @classmethod
@@ -392,6 +444,12 @@ class Joint:
     seat_frame: str = ""
     #: The workpiece pack the joint was read from, if any.
     catalog: Optional[tuple] = None
+    #: A joint the cell is built with (`bolt_on`): the plates the screws
+    #: pass between `b` and `a` (in that order), the diameter those are
+    #: drilled to, and the item that counts the screws.
+    through: list[str] = field(default_factory=list)
+    clearance_mm: Optional[float] = None
+    screws: str = ""
 
     def hole_frame(self, hole_id: str) -> str:
         return self.frames[hole_id]
@@ -533,6 +591,56 @@ def _range(value, pick: str = "max") -> Optional[float]:
     return None if value is None else float(value)
 
 
+def _face_pattern(face: dict) -> BoltPattern:
+    """A pack's mating face (`mounting.interfaces[]`) as a pattern: its
+    `geometry.holes` and `locators`, a `{min, max}` taken at the bound that
+    is safe to design against."""
+    geometry = face.get("geometry") or {}
+    holes = []
+    for h in geometry.get("holes", []):
+        holes.append(Hole(
+            str(h["id"]), (float(h["position_mm"][0]), float(h["position_mm"][1])),
+            str(h.get("kind", "threaded")), diameter_mm=_range(h.get("diameter_mm")),
+            depth_mm=_range(h.get("depth_mm"), "min"), thread_start_mm=_range(h.get("thread_start_mm")) or 0.0,
+            grip_mm=_range(h.get("grip_mm")),
+            tolerance_mm=float(h.get("position_tolerance_mm") or 0.2),
+        ))
+    locators = [
+        Locator(str(l["id"]), (float(l["position_mm"][0]), float(l["position_mm"][1])),
+                str(l.get("kind", "pin")), diameter_mm=_range(l.get("diameter_mm"), "min"),
+                depth_mm=_range(l.get("depth_mm"), "min"))
+        for l in geometry.get("locators", [])
+    ]
+    return BoltPattern(holes, locators)
+
+
+def pattern_of(ref, role: str = "mount", *, frame: Optional[str] = None) -> BoltPattern:
+    """The holes and locators a catalog package declares on one of its
+    mating faces — `mounting.interfaces[]` of role `mount` (the face the
+    product is fixed by) or `flange` (the face something is fixed to),
+    `frame` picking one when the package declares several of that role —
+    as a pattern in that face's frame. `ref` is a catalog id, an
+    `(id, revision)` pair or a package directory. Nothing is measured off
+    a mesh: a package that declares no holes on the face has none to
+    give."""
+    from ._spec import package
+
+    _directory, manifest, _revision = package(ref)
+    name = manifest.get("id", ref)
+    mounting = manifest.get("mounting") or {}
+    faces = [i for i in mounting.get("interfaces", [])
+             if isinstance(i, dict) and i.get("role") == role and (frame is None or i.get("frame") == frame)]
+    if not faces:
+        raise ValueError(f"{name}: no `{role}` face" + (f" on frame {frame!r}" if frame else "")
+                         + " in mounting.interfaces")
+    if len(faces) > 1:
+        raise ValueError(f"{name}: {len(faces)} `{role}` faces — pass frame= "
+                         f"({', '.join(str(i.get('frame')) for i in faces)})")
+    if not (faces[0].get("geometry") or {}).get("holes"):
+        raise ValueError(f"{name}: its `{role}` face declares no holes (mounting.interfaces[].geometry.holes)")
+    return _face_pattern(faces[0])
+
+
 def _joint_from_pack(catalog) -> dict:
     """What a workpiece pack's `mounting` states about its bolted joint, as
     the arguments `joint()` takes: the `flange` face's holes and locators
@@ -548,28 +656,8 @@ def _joint_from_pack(catalog) -> dict:
     if "flange" not in faces or "mount" not in faces:
         raise ValueError(f"{spec.id}: a bolted joint needs a `flange` (threaded) and a `mount` (clearance) face in mounting.interfaces")
 
-    def pattern(face: dict) -> BoltPattern:
-        geometry = face.get("geometry") or {}
-        holes = []
-        for h in geometry.get("holes", []):
-            rules = h.get("fastener_rules") or {}
-            holes.append(Hole(
-                str(h["id"]), (float(h["position_mm"][0]), float(h["position_mm"][1])),
-                str(h.get("kind", "threaded")), diameter_mm=_range(h.get("diameter_mm")),
-                depth_mm=_range(h.get("depth_mm"), "min"), thread_start_mm=_range(h.get("thread_start_mm")) or 0.0,
-                grip_mm=_range(h.get("grip_mm")),
-                tolerance_mm=float(h.get("position_tolerance_mm") or 0.2),
-            ))
-        locators = [
-            Locator(str(l["id"]), (float(l["position_mm"][0]), float(l["position_mm"][1])),
-                    str(l.get("kind", "pin")), diameter_mm=_range(l.get("diameter_mm"), "min"),
-                    depth_mm=_range(l.get("depth_mm"), "min"))
-            for l in geometry.get("locators", [])
-        ]
-        return BoltPattern(holes, locators)
-
     flange, mount = faces["flange"], faces["mount"]
-    pattern_a, pattern_b = pattern(flange), pattern(mount)
+    pattern_a, pattern_b = _face_pattern(flange), _face_pattern(mount)
     rules = [h.get("fastener_rules") or {} for h in (flange.get("geometry") or {}).get("holes", [])]
     engagements = [float(r["min_engagement_mm"]) for r in rules if r.get("min_engagement_mm") is not None]
     fasteners = mount.get("fasteners") or []
@@ -665,6 +753,916 @@ def check(joint: Joint, driver: Optional[Driver] = None) -> list[Finding]:
             out.append(Finding("error", "stroke_short",
                                f"{driver.name}: a {driver.stroke_m * 1e3:.0f} mm stroke cannot run a screw {driver.run_m * 1e3:.0f} mm down", driver.name))
     return out
+
+
+# ------------------------------------------------- joints a cell is built with
+_BOLT_ON = "bolt_on"
+#: What a stack may be open by before it is a finding: 0.05 mm, a shim.
+_STACK_TOL_M = 5e-5
+
+
+def _dot(a: Point3, b: Point3) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _along(point: Point3, direction: Point3, distance: float) -> Point3:
+    return (point[0] + direction[0] * distance, point[1] + direction[1] * distance,
+            point[2] + direction[2] * distance)
+
+
+def _conj(q: Quat) -> Quat:
+    return (-q[0], -q[1], -q[2], q[3])
+
+
+def _qmul(a: Quat, b: Quat) -> Quat:
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return (aw * bx + ax * bw + ay * bz - az * by, aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw, aw * bw - ax * bx - ay * by - az * bz)
+
+
+@dataclass(frozen=True)
+class _Plate:
+    """A box obstacle as one layer of a joint: the axis of the box the
+    screws run along (pointing with the joint's +Z when `sign` is +1),
+    and where its faces stand on that line."""
+
+    name: str
+    centre: Point3
+    quat: Quat
+    size: Point3
+    axis: int
+    sign: float
+    level: float
+
+    @property
+    def thickness(self) -> float:
+        return self.size[self.axis]
+
+    @property
+    def top(self) -> float:
+        return self.level + self.thickness / 2
+
+    @property
+    def bottom(self) -> float:
+        return self.level - self.thickness / 2
+
+    @property
+    def span_mm(self) -> Point2:
+        """The two sides the holes are laid out on, millimetres."""
+        return (self.size[(self.axis + 1) % 3] * 1000.0, self.size[(self.axis + 2) % 3] * 1000.0)
+
+    def face(self, up: bool) -> str:
+        """The face on the joint's +Z side (`up`) or the other, named by
+        the box's own axis: `+z` is the top of a plate lying flat."""
+        return ("+" if (self.sign > 0) == up else "-") + "xyz"[self.axis]
+
+    def local_mm(self, point: Point3) -> Point2:
+        """A world point on the plate's own sheet: millimetres from the
+        corner at the box's (−, −), seen from the face its axis points
+        out of."""
+        d = _rotate(_conj(self.quat), (point[0] - self.centre[0], point[1] - self.centre[1], point[2] - self.centre[2]))
+        i, j = (self.axis + 1) % 3, (self.axis + 2) % 3
+        return ((d[i] + self.size[i] / 2) * 1000.0, (d[j] + self.size[j] / 2) * 1000.0)
+
+
+def _plate(scene, name: str, normal: Point3) -> _Plate:
+    """The box obstacle `name` as a layer across `normal`; `ValueError`
+    says why it is not one."""
+    if name not in scene.obstacle_names:
+        raise ValueError(f"{name!r} is not an obstacle in the scene")
+    size = scene.obstacle_box(name)
+    if size is None:
+        raise ValueError(f"{name!r} is not a box — holes are laid out on a plate (bt.parts.plate, add_box)")
+    centre, quat = scene.obstacle_pose(name)
+    for axis in range(3):
+        along = _dot(_rotate(quat, tuple(1.0 if k == axis else 0.0 for k in range(3))), normal)
+        if abs(along) > 1.0 - 1e-6:
+            return _Plate(name, tuple(centre), tuple(quat), tuple(float(v) for v in size), axis,
+                          1.0 if along > 0 else -1.0, _dot(centre, normal))
+    raise ValueError(f"{name!r} has no face square to the screws")
+
+
+def _resident(scene, name: str) -> str:
+    """What `name` is in the scene: a `robot`, an `obstacle`, a `group` of
+    obstacles — or nothing."""
+    if name in scene.robots:
+        return "robot"
+    names = scene.obstacle_names
+    if name in names:
+        return "obstacle"
+    return "group" if any(other.startswith(name + "/") for other in names) else ""
+
+
+def _own_face(scene, name: str, part: str, what: str) -> Pose:
+    """Where a part's own frame puts its mounting face: a robot's base; a
+    box's face on its −Z side; another obstacle's origin."""
+    if what == "robot":
+        position, quat = scene.robot_base_pose_of(part)
+        return tuple(position), tuple(quat)
+    if what == "obstacle":
+        position, quat = scene.obstacle_pose(part)
+        size = scene.obstacle_box(part)
+        if size is not None:
+            position = _along(position, _rotate(quat, (0.0, 0.0, 1.0)), -size[2] / 2)
+        return tuple(position), tuple(quat)
+    raise ValueError(f"{name}: {part!r} is a group and has no frame of its own — say where its holes are with at=")
+
+
+def _pattern_json(pattern: BoltPattern) -> dict:
+    return {
+        "holes": [{"id": h.id, "xy_mm": [float(h.xy_mm[0]), float(h.xy_mm[1])], "kind": h.kind,
+                   "diameter_mm": h.diameter_mm, "depth_mm": h.depth_mm, "thread_start_mm": h.thread_start_mm,
+                   "grip_mm": h.grip_mm, "tolerance_mm": h.tolerance_mm} for h in pattern.holes],
+        "locators": [{"id": l.id, "xy_mm": [float(l.xy_mm[0]), float(l.xy_mm[1])], "kind": l.kind,
+                      "diameter_mm": l.diameter_mm, "depth_mm": l.depth_mm} for l in pattern.locators],
+    }
+
+
+def _pattern_from(data: Mapping) -> BoltPattern:
+    return BoltPattern(
+        [Hole(str(h["id"]), (float(h["xy_mm"][0]), float(h["xy_mm"][1])), str(h.get("kind", "threaded")),
+              diameter_mm=h.get("diameter_mm"), depth_mm=h.get("depth_mm"),
+              thread_start_mm=float(h.get("thread_start_mm") or 0.0), grip_mm=h.get("grip_mm"),
+              tolerance_mm=float(h.get("tolerance_mm") or 0.2)) for h in data["holes"]],
+        [Locator(str(l["id"]), (float(l["xy_mm"][0]), float(l["xy_mm"][1])), str(l.get("kind", "pin")),
+                 diameter_mm=l.get("diameter_mm"), depth_mm=l.get("depth_mm")) for l in data.get("locators") or []],
+    )
+
+
+def _ref_json(ref):
+    """A catalog reference as JSON holds it: an id, a directory, or an
+    `[id, revision]` pair."""
+    if ref is None or isinstance(ref, str):
+        return ref
+    if isinstance(ref, Path):
+        return str(ref)
+    return [None if v is None else str(v) for v in ref]
+
+
+def _ref_from(value):
+    return tuple(value) if isinstance(value, list) else value
+
+
+def _fastener_json(fastener: Fastener) -> dict:
+    return {
+        "thread_mm": fastener.thread_mm, "pitch_mm": fastener.pitch_mm, "length_mm": fastener.length_mm,
+        "head_dk_mm": fastener.head_dk_mm, "head_k_mm": fastener.head_k_mm, "drive_s_mm": fastener.drive_s_mm,
+        "head_standard": fastener.head_standard, "property_class": fastener.property_class,
+        "model": fastener.model, "mass_kg": fastener.mass_kg, "torque_ref_nm": fastener.torque_ref_nm,
+        "catalog": _ref_json(fastener.catalog), "source": _ref_json(fastener.source),
+    }
+
+
+def _fastener_from(data: Mapping) -> Fastener:
+    return Fastener(
+        thread_mm=float(data["thread_mm"]), pitch_mm=float(data["pitch_mm"]), length_mm=float(data["length_mm"]),
+        head_dk_mm=float(data["head_dk_mm"]), head_k_mm=float(data["head_k_mm"]),
+        drive_s_mm=float(data["drive_s_mm"]), head_standard=str(data.get("head_standard", "ISO 4762")),
+        property_class=str(data.get("property_class", "8.8")), model=data.get("model"),
+        mass_kg=data.get("mass_kg"), torque_ref_nm=data.get("torque_ref_nm"),
+        catalog=_ref_from(data.get("catalog")), source=_ref_from(data.get("source")),
+    )
+
+
+def _built(scene, name: str, args: Mapping) -> tuple[Joint, list[Finding]]:
+    """The joint `bolt_on` recorded as `args`, against the scene as it
+    stands now: the plates' thicknesses and where the parts are are read,
+    not remembered. Returns the joint and what does not add up;
+    `ValueError` is a joint that cannot be read at all (a part that left
+    the scene, a plate that is no longer a box)."""
+    part, onto = str(args["part"]), str(args["onto"])
+    between = [str(n) for n in args.get("through") or []]
+    pattern = _pattern_from(args["pattern"])
+    fastener = _fastener_from(args["fastener"])
+    threaded = pattern.holes[0].kind == "threaded"
+    what = _resident(scene, part)
+    if not what:
+        raise ValueError(f"{name}: {part!r} is not in the scene")
+    at = args.get("at")
+    position, quat = (tuple(at[0]), tuple(at[1])) if at is not None else _own_face(scene, name, part, what)
+    norm = math.sqrt(sum(v * v for v in quat))
+    if not norm > 1e-9:
+        raise ValueError(f"{name}: at= needs a unit quaternion")
+    quat = tuple(float(v) / norm for v in quat)
+    position = tuple(float(v) for v in position)
+    normal = _rotate(quat, (0.0, 0.0, 1.0))
+    try:
+        plates = [_plate(scene, n, normal) for n in (*between, onto)]
+    except ValueError as exc:
+        raise ValueError(f"{name}: {exc}") from None
+    own = None
+    if what == "obstacle":
+        try:
+            own = _plate(scene, part, normal)
+        except ValueError:
+            own = None
+
+    findings: list[Finding] = []
+    level, above = _dot(position, normal), part
+    for plate in plates:
+        gap = level - plate.top
+        if abs(gap) > _STACK_TOL_M:
+            findings.append(Finding(
+                "error", "stack_gap",
+                f"{name}: {above} {'stands' if gap > 0 else 'sinks'} {abs(gap) * 1e3:.2f} mm "
+                f"{'above' if gap > 0 else 'into'} {plate.name}", name))
+        level, above = plate.bottom, plate.name
+    passed_mm = sum(plate.thickness for plate in plates[:-1]) * 1000.0
+    last_mm = plates[-1].thickness * 1000.0
+    thread = fastener.thread_mm
+    clearance = args.get("clearance_mm")
+    if clearance is None:
+        clearance = CLEARANCE_MM.get(int(round(thread))) if abs(thread - round(thread)) < 1e-9 else None
+    drilled = bool(between) or threaded or (own is not None and any(h.diameter_mm is None for h in pattern.holes))
+    if clearance is None and drilled:
+        raise ValueError(f"{name}: no ISO 273 clearance hole is tabled for M{_plain(thread)} — give clearance_mm=")
+
+    if threaded:
+        if args.get("grip_mm") is not None or args.get("depth_mm") is not None:
+            raise ValueError(f"{name}: {part} holds the threads — grip_mm= and depth_mm= describe a part "
+                             "the screws pass through")
+        # The screws come through the plates into `part`: the joint's +Z
+        # (out of the threaded side) is the other way round from `at`'s.
+        a, b, through = part, onto, list(reversed(between))
+        seat = (position, _qmul(quat, (1.0, 0.0, 0.0, 0.0)))
+        grip = passed_mm + last_mm
+        pattern_a = BoltPattern(
+            [replace(h, xy_mm=(h.xy_mm[0], -h.xy_mm[1])) for h in pattern.holes],
+            [replace(l, xy_mm=(l.xy_mm[0], -l.xy_mm[1])) for l in pattern.locators])
+        pattern_b = BoltPattern([
+            Hole(h.id, (h.xy_mm[0], -h.xy_mm[1]), "clearance", diameter_mm=float(clearance), grip_mm=grip,
+                 tolerance_mm=h.tolerance_mm) for h in pattern.holes])
+        thickness = grip / 1000.0
+    else:
+        grips = []
+        for h in pattern.holes:
+            g = h.grip_mm if h.grip_mm is not None else args.get("grip_mm")
+            if g is None and own is not None:
+                g = own.thickness * 1000.0
+            if g is None:
+                raise ValueError(f"{name}: how much of {part} the screws pass through is not stated — "
+                                 "give grip_mm= (or holes with grip_mm)")
+            grips.append(float(g))
+        depth = args.get("depth_mm")
+        if depth is None:
+            depth = last_mm
+        elif depth > last_mm + 1e-9:
+            raise ValueError(f"{name}: a {_plain(float(depth))} mm thread in {onto}, which is {last_mm:g} mm thick")
+        a, b, through = onto, part, list(between)
+        seat = (_along(position, normal, -passed_mm / 1000.0), quat)
+        pattern_a = BoltPattern([
+            Hole(h.id, h.xy_mm, "threaded", diameter_mm=thread, depth_mm=float(depth), tolerance_mm=h.tolerance_mm)
+            for h in pattern.holes])
+        pattern_b = BoltPattern([replace(h, grip_mm=g + passed_mm) for h, g in zip(pattern.holes, grips)],
+                                list(pattern.locators))
+        thickness = (max(grips) + passed_mm) / 1000.0
+
+    order = args.get("order", "star")
+    ids = [h.id for h in pattern.holes]
+    if isinstance(order, str):
+        if order != "star":
+            raise ValueError(f"{name}: order is 'star' or the hole ids in sequence")
+        sequence = star_order(pattern.holes)
+    else:
+        sequence = [str(i) for i in order]
+        if sorted(sequence) != sorted(ids):
+            raise ValueError(f"{name}: order must name every hole once — {ids}")
+    torque = args["torque_nm"]
+    made = Joint(
+        name=name, a=a, b=b, pattern_a=pattern_a, pattern_b=pattern_b, fastener=fastener,
+        torque_nm=(float(torque[0]), float(torque[1])), seat=seat, thickness_m=thickness,
+        min_engagement_mm=args.get("min_engagement_mm"), washer_mm=float(args.get("washer_mm") or 0.0),
+        order=sequence, through=through, clearance_mm=None if clearance is None else float(clearance),
+        screws=f"{name}/screws",
+    )
+    for hole in pattern_a.holes:
+        offset = _rotate(seat[1], (hole.xy_mm[0] / 1000.0, hole.xy_mm[1] / 1000.0, thickness))
+        made.poses[hole.id] = ((seat[0][0] + offset[0], seat[0][1] + offset[1], seat[0][2] + offset[2]), seat[1])
+
+    for hole in pattern.holes:
+        if hole.diameter_mm is None:
+            continue
+        if threaded and abs(hole.diameter_mm - thread) > 0.01:
+            findings.append(Finding("error", "screw_mismatch",
+                                    f"{name}: hole {hole.id} of {part} is M{_plain(hole.diameter_mm)}, "
+                                    f"the screw is M{_plain(thread)}", name))
+        elif not threaded and hole.diameter_mm < thread:
+            findings.append(Finding("error", "screw_mismatch",
+                                    f"{name}: hole {hole.id} of {part} is Ø{_plain(hole.diameter_mm)}, "
+                                    f"an M{_plain(thread)} screw does not pass", name))
+    findings += check(made)
+    for row in _joint_holes(scene, made):
+        plate, x, y = row["_plate"], row["x_mm"], row["y_mm"]
+        radius = (row["diameter_mm"] if row["diameter_mm"] is not None else row["thread_mm"]) / 2.0
+        w, d = plate.span_mm
+        if not (radius - 1e-6 <= x <= w - radius + 1e-6 and radius - 1e-6 <= y <= d - radius + 1e-6):
+            findings.append(Finding("error", "hole_off_part",
+                                    f"{name}: hole {row['hole']} lands at ({x:.1f}, {y:.1f}) mm on {plate.name}, "
+                                    f"a {w:g} x {d:g} mm face", name))
+    return made, findings
+
+
+def _joint_holes(scene, joint: Joint) -> list[dict]:
+    """Every hole a built joint puts in a plate — one row per hole and
+    plate, with the plate it is in (`_plate`). In the joint's frame the
+    screws run down −Z: they enter each layer by its +Z face, are drilled
+    through `b` and the plates between, and end in `a`'s threads."""
+    normal = _rotate(joint.seat[1], (0.0, 0.0, 1.0))
+    f = joint.fastener
+    thread_text = f"M{_plain(f.thread_mm)}x{_plain(f.pitch_mm)}"
+    layers = []
+    for name, tapped in ((joint.b, False), *((n, False) for n in joint.through), (joint.a, True)):
+        if name in scene.obstacle_names and scene.obstacle_box(name) is not None:
+            try:
+                layers.append((_plate(scene, name, normal), tapped))
+            except ValueError:
+                pass
+    out: list[dict] = []
+
+    def point(xy_mm: Point2) -> Point3:
+        offset = _rotate(joint.seat[1], (xy_mm[0] / 1000.0, xy_mm[1] / 1000.0, 0.0))
+        return (joint.seat[0][0] + offset[0], joint.seat[0][1] + offset[1], joint.seat[0][2] + offset[2])
+
+    for plate, tapped in layers:
+        view = "+" + "xyz"[plate.axis]
+        for hole_a in joint.pattern_a.holes:
+            x, y = plate.local_mm(point(hole_a.xy_mm))
+            row = {"joint": joint.name, "hole": hole_a.id, "x_mm": x, "y_mm": y, "view": view,
+                   "face": plate.face(True), "screw": f.model_name, "_plate": plate}
+            if tapped:
+                depth = hole_a.depth_mm
+                blind = depth is not None and depth < plate.thickness * 1000.0 - 1e-6
+                row.update(kind="threaded", size=thread_text, thread_mm=f.thread_mm, pitch_mm=f.pitch_mm,
+                           diameter_mm=None, depth_mm=float(depth) if blind else None)
+            else:
+                # `b` is drilled as its own pattern says; a plate between
+                # — and a `b` that names no diameter — to the joint's
+                # clearance.
+                diameter = joint.pattern_b.hole(hole_a.id).diameter_mm if plate.name == joint.b else None
+                if diameter is None:
+                    diameter = joint.clearance_mm
+                row.update(kind="clearance", size=f"Ø{_plain(diameter)}", thread_mm=None, pitch_mm=None,
+                           diameter_mm=float(diameter), depth_mm=None)
+            out.append(row)
+
+    # A locator of one side asks the layer that meets it for a hole.
+    stack = [joint.b, *joint.through, joint.a]
+    for owner, locators in ((joint.b, joint.pattern_b.locators), (joint.a, joint.pattern_a.locators)):
+        if not locators:
+            continue
+        index = stack.index(owner)
+        neighbour = stack[index + 1] if owner == joint.b else stack[index - 1]
+        plate = next((p for p, _ in layers if p.name == neighbour), None)
+        if plate is None:
+            continue
+        for loc in locators:
+            if loc.diameter_mm is None:
+                continue
+            x, y = plate.local_mm(point(loc.xy_mm))
+            out.append({"joint": joint.name, "hole": loc.id, "x_mm": x, "y_mm": y,
+                        "view": "+" + "xyz"[plate.axis],
+                        "face": plate.face(owner == joint.b), "screw": None, "_plate": plate,
+                        "kind": "locating", "size": f"Ø{_plain(loc.diameter_mm)}", "thread_mm": None,
+                        "pitch_mm": None, "diameter_mm": float(loc.diameter_mm),
+                        "depth_mm": None if loc.depth_mm is None else float(loc.depth_mm)})
+    return out
+
+
+def bolt_on(
+    scene,
+    name: str,
+    part: str,
+    *,
+    onto: str,
+    pattern: BoltPattern,
+    fastener: Fastener,
+    torque_nm: Union[float, tuple[float, float]],
+    through: Sequence[str] = (),
+    at: Optional[Pose] = None,
+    grip_mm: Optional[float] = None,
+    depth_mm: Optional[float] = None,
+    clearance_mm: Optional[float] = None,
+    min_engagement_mm: Optional[float] = None,
+    washer_mm: float = 0.0,
+    order: Union[str, Sequence[str]] = "star",
+    manufacturer: Optional[str] = None,
+    strict: bool = True,
+) -> Joint:
+    """Declares a bolted joint the cell is *built* with — the arm on its
+    plate, a fixture on the table — from one hole pattern: `part`'s (a
+    robot, an obstacle or a group of them). The plates' side is derived.
+
+    `onto` is the plate the joint ends in and `through` the plates
+    between it and `part`, nearest `part` first; all are box obstacles
+    whose faces lie square to the screws. What the screws do follows from
+    the pattern's holes:
+
+    - **clearance** holes — `part` is drilled (a robot's base flange): the
+      screws go in from `part`, through the plates between, into threads
+      in `onto` — `depth_mm` deep, right through when omitted. `grip_mm`
+      is how much of `part` is under the heads, where the holes do not
+      state it (a box's own thickness is read);
+    - **threaded** holes — `part` holds the threads (a tool flange, a
+      guide block): the screws come from the far face of `onto` and
+      every plate is drilled through.
+
+    Drilled plates take the ISO 273 medium clearance hole of the thread
+    (`CLEARANCE_MM`), or `clearance_mm`.
+
+    `pattern` is in the frame `at` — a world pose on `part`'s mounting
+    face, +Z pointing from the plates into `part`. Omitted, it is the
+    part's own frame: a robot's base, a box's face on its −Z side, any
+    other obstacle's origin; a group has none and needs `at`. An omitted
+    `at` is not remembered: the joint is read against where the parts
+    are, so a plate moved or made thicker shows in its hole table — and
+    in what `check_joints` finds.
+
+    `torque_nm` and `min_engagement_mm` are the joint's own figures, as
+    for `joint()`. With `strict` (the default) a joint that cannot be
+    made as declared is refused: a stack that does not close
+    (`stack_gap`), a hole off a plate (`hole_off_part`), a screw that
+    does not fit its hole (`screw_mismatch`), and what `check` finds —
+    too little engagement, a tip through the thread's depth.
+
+    Nothing is put in the scene. The screws are one line of the bill —
+    the item `<name>/screws`, bought for the unit the joint is named
+    under — and the joint is kept on that line, so `joints(scene)`,
+    `hole_table` and `export_fabrication_sheet` find it in a cell opened
+    from a project file. Returns the joint (`a` = the threaded side,
+    `b` = the side under the heads)."""
+    if not isinstance(pattern, BoltPattern):
+        raise TypeError("bolt_on: pattern is a BoltPattern")
+    kinds = {h.kind for h in pattern.holes}
+    if len(kinds) != 1:
+        raise ValueError("bolt_on: a pattern of both threaded and clearance holes is two joints — declare each")
+    lo, hi = (float(torque_nm), float(torque_nm)) if isinstance(torque_nm, (int, float)) else (
+        float(torque_nm[0]), float(torque_nm[1]))
+    if not 0 < lo <= hi:
+        raise ValueError("bolt_on: torque_nm must be positive, min <= max")
+    if washer_mm < 0:
+        raise ValueError("bolt_on: washer_mm must not be negative")
+    for label, value in (("grip_mm", grip_mm), ("depth_mm", depth_mm), ("clearance_mm", clearance_mm)):
+        if value is not None and not value > 0:
+            raise ValueError(f"bolt_on: {label} must be positive")
+    names = [part, *through, onto]
+    if len(set(names)) != len(names):
+        raise ValueError(f"bolt_on: {names} names a part twice")
+    if any(entry["target"] == f"{name}/screws" and (entry["generator"] or {}).get("name") != _BOLT_ON
+           for entry in scene.parts()):
+        raise ValueError(f"bolt_on: {name}/screws is already something else on the bill")
+    args = {
+        "part": part, "onto": onto, "through": [str(n) for n in through],
+        "pattern": _pattern_json(pattern), "fastener": _fastener_json(fastener),
+        "at": None if at is None else [[float(v) for v in at[0]], [float(v) for v in at[1]]],
+        "grip_mm": grip_mm, "depth_mm": depth_mm, "clearance_mm": clearance_mm, "torque_nm": [lo, hi],
+        "min_engagement_mm": min_engagement_mm, "washer_mm": float(washer_mm),
+        "order": order if isinstance(order, str) else [str(i) for i in order],
+    }
+    try:
+        made, findings = _built(scene, name, args)
+    except ValueError as exc:
+        raise ValueError(f"bolt_on: {exc}") from None
+    errors = [f for f in findings if f.severity == "error"]
+    if strict and errors:
+        raise ValueError(f"joint {name!r} cannot be made: " + "; ".join(f.message for f in errors))
+    fastener.item(scene, made.screws, len(pattern.holes), parent=_unit_of(scene, name),
+                  manufacturer=manufacturer, generator=(_BOLT_ON, args))
+    return made
+
+
+def _unit_of(scene, name: str) -> Optional[str]:
+    """The unit a joint named `name` belongs to: the nearest name above it
+    that stands in the scene (a robot, an obstacle or a group of them),
+    which is what its screws are bought for and leave with."""
+    head = name
+    while "/" in head:
+        head = head.rsplit("/", 1)[0]
+        if _resident(scene, head):
+            return head
+    return None
+
+
+def _read_joints(scene) -> tuple[list[Joint], list[Finding]]:
+    made: list[Joint] = []
+    findings: list[Finding] = []
+    for entry in scene.parts():
+        record = entry.get("generator")
+        if entry.get("kind") != "item" or not record or record.get("name") != _BOLT_ON:
+            continue
+        name = entry["target"].rsplit("/", 1)[0]
+        try:
+            joint_, found = _built(scene, name, record["args"])
+        except (ValueError, KeyError, TypeError) as exc:
+            findings.append(Finding("error", "joint_unreadable", str(exc) if str(exc).startswith(name)
+                                    else f"{name}: {exc}", name))
+            continue
+        made.append(joint_)
+        findings += found
+    return made, findings
+
+
+def joints(scene) -> list[Joint]:
+    """The joints the cell is built with (`bolt_on`), read from the bill's
+    record of them against the scene as it stands — in a cell just
+    scripted and in one opened from a project file alike. A joint whose
+    parts have left the scene is not returned; `check_joints` says so."""
+    return _read_joints(scene)[0]
+
+
+def check_joints(scene) -> list[Finding]:
+    """What does not add up in the joints the cell is built with, as the
+    scene stands now: what `bolt_on` refuses (`stack_gap`,
+    `hole_off_part`, `screw_mismatch`), what `check` finds in each
+    (`engagement_short`, `hole_bottom`, `torque_over_table`), a joint
+    whose parts are gone (`joint_unreadable`), and two holes of
+    different joints that run into each other in one plate
+    (`holes_overlap`). Run it after a plate was moved or made again."""
+    made, findings = _read_joints(scene)
+    return findings + _overlaps(scene, made)
+
+
+def check_guides(scene) -> list[Finding]:
+    """How far the cell's linear guides are asked to run, as the scene
+    stands now. A guide (`bt.parts.linear_guide`) carries and does not
+    drive, so each is read with the linear axis that moves its blocks —
+    a cylinder, an actuator — from where the blocks stand, over the
+    axis's whole range, against the ends of the rail:
+
+    - `guide_overrun` (error): a block is asked to run past an end of
+      its rail — the stroke is longer than the guide's travel, or the
+      blocks start too near one end;
+    - `guide_misaligned` (error): the axis does not run along the rail;
+    - `guide_blocks_split` (error): the axis moves some of the guide's
+      blocks and leaves the others standing;
+    - `guide_not_driven` (info): nothing moves the blocks along the rail
+      (an axis that carries the rail as well moves the guide, not its
+      blocks);
+    - `guide_unreadable` (error): the rail or a block is gone.
+
+    Run it after an axis was given a longer stroke or a rail a shorter
+    length: nothing else in the cell notices."""
+    import json
+
+    axes = [(device["name"], device["kind"])
+            for device in json.loads(scene._project_json()).get("devices", [])
+            if device.get("kind", {}).get("kind") == "linear_axis"]
+    findings: list[Finding] = []
+    for part in scene.parts():
+        record = part.get("generator")
+        if not record or record.get("name") != "linear_guide":
+            continue
+        name = part["target"]
+        count = int(float(part["attributes"].get("blocks", 1)))
+        rail = f"{name}/rail"
+        slides = [f"{name}/block_{i + 1}" for i in range(count)]
+        boxes = {n: scene.obstacle_box(n) if n in scene.obstacle_names else None for n in [rail, *slides]}
+        if any(box is None for box in boxes.values()):
+            findings.append(Finding("error", "guide_unreadable",
+                                    f"{name}: its rail or a block is no longer a box in the scene", name))
+            continue
+        centre, quat = scene.obstacle_pose(rail)
+        along = _rotate(quat, (1.0, 0.0, 0.0))
+        length = boxes[rail][0]
+        # Each block's two ends along the rail, from the rail's first end.
+        ends = []
+        for slide in slides:
+            at = _dot(tuple(a - b for a, b in zip(scene.obstacle_pose(slide)[0], centre)), along) + length / 2
+            ends += [at - boxes[slide][0] / 2, at + boxes[slide][0] / 2]
+        low, high = min(ends), max(ends)
+        # An axis that carries the rail too moves the whole guide — a cross
+        # slide on the axis under it — and runs nothing along it.
+        drivers = [(axis, kind) for axis, kind in axes
+                   if rail not in kind["objects"] and any(slide in kind["objects"] for slide in slides)]
+        if not drivers:
+            findings.append(Finding("info", "guide_not_driven", f"{name}: no axis moves its blocks", name))
+        for axis, kind in drivers:
+            moved = [slide for slide in slides if slide in kind["objects"]]
+            if len(moved) < len(slides):
+                findings.append(Finding(
+                    "error", "guide_blocks_split",
+                    f"{name}: {axis} moves {len(moved)} of its {len(slides)} blocks", name))
+            direction = kind["axis"]
+            norm = math.sqrt(_dot(direction, direction)) or 1.0
+            cosine = _dot(tuple(c / norm for c in direction), along)
+            if abs(abs(cosine) - 1.0) > 1e-6:
+                angle = math.degrees(math.acos(max(-1.0, min(1.0, abs(cosine)))))
+                findings.append(Finding(
+                    "error", "guide_misaligned", f"{name}: {axis} runs {angle:.1f}° off its rail", name))
+                continue
+            sign = 1.0 if cosine > 0 else -1.0
+            reach = [sign * (float(end) - float(kind["position"])) for end in kind["range"]]
+            first, last = low + min(reach), high + max(reach)
+            if first < -1e-6 or last > length + 1e-6:
+                findings.append(Finding(
+                    "error", "guide_overrun",
+                    f"{name}: {axis} runs its blocks from {round(first * 1000.0, 1) + 0.0:g} to "
+                    f"{round(last * 1000.0, 1) + 0.0:g} mm along a {length * 1000.0:.0f} mm rail", name))
+    return findings
+
+
+# How a beam's deflection under a load W goes with its length: W L^3 / (k E I).
+# The four cases a frame maker's guide tabulates — ends free to turn or
+# fixed, the load at the middle or spread evenly.
+_BEAM = {("supported", False): 48.0, ("supported", True): 384.0 / 5.0, ("fixed", False): 192.0, ("fixed", True): 384.0}
+_G = 9.80665
+
+
+def _frame_units(scene) -> list[tuple[str, dict]]:
+    """The scene's frame units and the arguments each was built with."""
+    return [
+        (entry["target"], entry["generator"].get("args") or {})
+        for entry in scene.parts()
+        if entry.get("generator") and entry["generator"].get("name") in ("frame_unit", "FrameUnit")
+    ]
+
+
+def _frame_rows(scene) -> tuple[list[dict], list[Finding]]:
+    from ._spec import Spec
+
+    rows: list[dict] = []
+    findings: list[Finding] = []
+    for unit, args in _frame_units(scene):
+        try:
+            loads = parts.frame_loads_declared(args.get("loads"))
+        except (TypeError, ValueError) as exc:
+            findings.append(Finding("error", "frame_unreadable", f"{unit}: {exc}", unit))
+            continue
+        if not loads:
+            findings.append(Finding(
+                "info", "frame_load_unknown",
+                f"{unit}: no load declared (loads= / FrameUnit.load) — its members' deflection is not rated", unit))
+            continue
+        catalog = args.get("catalog")
+        if catalog is None:
+            findings.append(Finding(
+                "info", "frame_not_rated", f"{unit}: built without a catalog — nothing states its profiles' stiffness",
+                unit))
+            continue
+        spec = Spec.load(tuple(catalog) if isinstance(catalog, list) else catalog)
+        modulus, moments = spec.rule("youngs_modulus_n_mm2"), spec.rule("second_moment_mm4")
+        ratio = float(spec.rule("deflection_ratio", 1000.0))
+        prefix = f"{unit}/profiles/"
+        members = {name.rsplit("/", 1)[1]: name for name in scene.obstacle_names if name.startswith(prefix)}
+        for tag, kg, spread, ends in loads:
+            name = members.get(tag)
+            box = scene.obstacle_box(name) if name is not None else None
+            if box is None:
+                findings.append(Finding(
+                    "error", "frame_unreadable", f"{unit}: its member {tag!r} is no longer a box in the scene", unit))
+                continue
+            short, cut = name[len(prefix):].split("/")[:2]
+            role = f"profile_{short}" if spec.has_component(f"profile_{short}") else short
+            length = float(cut[1:].split("-")[0])
+            w, d = spec.dimension_mm(role, "w", None), spec.dimension_mm(role, "d", None)
+            # The load is the weight: it runs along the side of the section
+            # that stands upright.
+            along = "d" if d is not None and w is not None and abs(d - w) > 1e-6 and abs(box[2] * 1000.0 - d) < 1e-3 else "w"
+            moment = (moments or {}).get(role) if isinstance(moments, Mapping) else None
+            inertia = moment.get(along) if isinstance(moment, Mapping) else None
+            if not isinstance(modulus, (int, float)) or not isinstance(inertia, (int, float)):
+                findings.append(Finding(
+                    "info", "frame_not_rated",
+                    f"{unit}: {spec.id} states no stiffness for its {short} profile — {tag!r} is not rated", unit))
+                continue
+            stiffness = _BEAM[(ends, spread)] * float(modulus) * float(inertia)
+            entry = scene.part(name.rsplit("/", 1)[0]) or {}
+            rows.append({
+                "unit": unit, "member": tag, "model": entry.get("model"), "length_mm": length,
+                "load_kg": float(kg), "load": "spread" if spread else "point", "ends": ends,
+                "deflection_mm": float(kg) * _G * length ** 3 / stiffness,
+                "limit_mm": length / ratio,
+                "allowable_kg": stiffness / (ratio * length ** 2) / _G,
+            })
+    return rows, findings
+
+
+def frame_loads(scene) -> list[dict]:
+    """The loads the cell's frame members were declared to carry
+    (`frame_unit(loads=...)`, `FrameUnit.load`), each rated the way the
+    frame's maker rates a profile: as a beam of the member's cut length
+    bending under the weight — `deflection_mm` at its middle, against
+    `limit_mm` (the length over the pack's `rules.deflection_ratio` —
+    MISUMI gives a deflection of 1/1000 of the length as the practical
+    maximum load) and the `allowable_kg` that reaches it. One row per
+    loaded member: `unit`, `member`, `model`, `length_mm`, `load_kg`,
+    `load` (`point` at the middle or `spread` along it) and `ends`
+    (`supported` or `fixed`).
+
+    The figures are the pack's (`rules.youngs_modulus_n_mm2`,
+    `rules.second_moment_mm4` per profile and per side of the section the
+    load runs along) and the formula is the maker's published one —
+    `W L^3 / (k E I)` with k = 48, 76.8, 192 or 384 — so a row reproduces
+    the maker's guide table, no more: one member, one load. What the
+    joints, the legs and the rest of the frame do is not rated."""
+    return _frame_rows(scene)[0]
+
+
+def check_frames(scene) -> list[Finding]:
+    """Holds the cell's frame members to the deflection guide their maker
+    publishes, as the scene stands now:
+
+    - `frame_deflection_over` (warning): a member bends more under its
+      declared load than the guide's limit (its length / 1000 for
+      MISUMI) — the practical maximum the maker gives, not a failure;
+    - `frame_load_unknown` (info): a frame unit carries no declared load,
+      so nothing is rated;
+    - `frame_not_rated` (info): the unit has no pack, or its pack states
+      no stiffness for that profile;
+    - `frame_unreadable` (error): a loaded member is gone from the scene.
+
+    See [`frame_loads`][botrail.assembly.frame_loads] for what is
+    computed."""
+    rows, findings = _frame_rows(scene)
+    for row in rows:
+        if row["deflection_mm"] > row["limit_mm"] + 1e-9:
+            how = "spread along it" if row["load"] == "spread" else "at its middle"
+            findings.append(Finding(
+                "warning", "frame_deflection_over",
+                f"{row['unit']}: {row['member']} ({row['model']}) bends {row['deflection_mm']:.2f} mm under "
+                f"{row['load_kg']:g} kg {how} — over the {row['limit_mm']:.2f} mm its maker gives as the practical "
+                f"maximum ({row['allowable_kg']:.1f} kg with its ends {row['ends']})", row["unit"]))
+    return findings
+
+
+def _overlaps(scene, made: Sequence[Joint]) -> list[Finding]:
+    findings: list[Finding] = []
+    rows: dict[str, list[dict]] = {}
+    for joint_ in made:
+        for row in _joint_holes(scene, joint_):
+            rows.setdefault(row["_plate"].name, []).append(row)
+    for plate, holes in rows.items():
+        for i, first in enumerate(holes):
+            for second in holes[i + 1:]:
+                # Holes of one joint are its pattern's business; holes on
+                # different faces are not on one sheet.
+                if first["joint"] == second["joint"] or first["view"] != second["view"]:
+                    continue
+                reach = sum((r["diameter_mm"] if r["diameter_mm"] is not None else r["thread_mm"]) / 2.0
+                            for r in (first, second))
+                apart = math.hypot(first["x_mm"] - second["x_mm"], first["y_mm"] - second["y_mm"])
+                if apart < reach:
+                    findings.append(Finding(
+                        "error", "holes_overlap",
+                        f"{plate}: hole {first['hole']} of {first['joint']} and hole {second['hole']} of "
+                        f"{second['joint']} are {apart:.1f} mm apart", plate))
+    return findings
+
+
+def hole_table(scene, part: str) -> list[dict]:
+    """The holes the cell's joints put in the plate `part` (a box
+    obstacle), one row each: `x_mm` / `y_mm` from the corner at the
+    box's (−, −) of the two sides the holes lie on, seen from the face
+    `view` (`+z`: the top of a plate lying flat) — the `face` the hole is
+    made from (`+z`, `-z`, …), its `kind` (`threaded`, `clearance` or
+    `locating`) and `size` (`M8x1.25`, `Ø9`), a `depth_mm` (`None` =
+    right through), and the `joint`, the `hole` of its pattern and the
+    `screw` it is for. Derived from `joints(scene)`: nothing is typed in,
+    and a plate nothing is bolted to has no holes."""
+    if part not in scene.obstacle_names or scene.obstacle_box(part) is None:
+        raise ValueError(f"hole_table: {part!r} is not a box obstacle — holes are laid out on a plate")
+    return _hole_rows(scene, part, joints(scene))
+
+
+def _hole_rows(scene, part: str, made: Sequence[Joint]) -> list[dict]:
+    out = []
+    for joint_ in made:
+        for row in _joint_holes(scene, joint_):
+            if row["_plate"].name == part:
+                out.append({key: (round(value, 3) if key in ("x_mm", "y_mm") else value)
+                            for key, value in row.items() if key != "_plate"})
+    return out
+
+
+def _fabrication(scene) -> dict:
+    """What `export_fabrication_sheet` and `fabrication_section` write:
+    the made parts on the bill (`bt.parts.fabricate`) with their holes,
+    the joints, and what does not add up."""
+    made, findings = _read_joints(scene)
+    findings = findings + _overlaps(scene, made)
+    names = scene.obstacle_names
+    made_parts = []
+    for entry in scene.parts():
+        category = entry.get("category") or ""
+        if category != "fabricated" and not category.startswith("fabricated."):
+            continue
+        name = entry["target"]
+        box = scene.obstacle_box(name) if name in names else None
+        made_parts.append({
+            "name": name, "model": entry.get("model"), "category": category, "qty": entry.get("qty", 1),
+            "description": entry.get("description"), **dict(entry.get("attributes") or {}),
+            # The box's own x, y and z: what a hole's X and Y run along.
+            "size_mm": None if box is None else [_plain(round(v * 1000.0, 3)) for v in box],
+            "holes": None if box is None else _hole_rows(scene, name, made),
+        })
+    rows = []
+    for joint_ in made:
+        engagement = min(joint_.engagement_mm(h) for h in joint_.order)
+        rows.append({
+            "name": joint_.name, "heads": joint_.b, "through": list(joint_.through), "threads": joint_.a,
+            "screw": joint_.fastener.model_name, "qty": len(joint_.order),
+            "torque_nm": list(joint_.torque_nm), "engagement_mm": round(engagement, 3),
+            "min_engagement_mm": joint_.min_engagement_mm, "order": list(joint_.order),
+        })
+    return {"parts": made_parts, "joints": rows, "findings": [f.to_dict() for f in findings]}
+
+
+def _fabrication_markdown(data: dict) -> str:
+    holes = sum(len(part["holes"] or []) for part in data["parts"])
+    text = [f"{len(data['parts'])} made part(s), {holes} hole(s) from {len(data['joints'])} bolted joint(s). "
+            "The holes follow from the joints declared with `bt.assembly.bolt_on`; a part fixed another way "
+            "is not drilled for it here. Positions are nominal: no tolerance, fit or surface finish is stated."]
+    for part in data["parts"]:
+        text += ["", f"### {part['name']} — {part['model'] or part['category']}", ""]
+        figures = [str(part["material"])] if part.get("material") else []
+        if part.get("thickness_mm") is not None:
+            figures.append(f"t{_plain(part['thickness_mm'])} mm")
+        if part.get("length_mm") is not None and part.get("width_mm") is not None:
+            figures.append(f"{_plain(part['length_mm'])} × {_plain(part['width_mm'])} mm")
+        if part.get("finish"):
+            figures.append(str(part["finish"]))
+        if part.get("mass_kg") is not None:
+            figures.append(f"{part['mass_kg']:g} kg")
+        figures.append(f"qty {part['qty']}")
+        text.append(", ".join(figures) + (f" — {part['description']}" if part.get("description") else ""))
+        if part["holes"] is None:
+            text += ["", "Not a plate: its holes are not tabulated."]
+            continue
+        if not part["holes"]:
+            text += ["", "No holes: nothing is bolted to it."]
+            continue
+        views = sorted({row["view"] for row in part["holes"]})
+        for view in views:
+            axis = "xyz".index(view[1])
+            across, up = part["size_mm"][(axis + 1) % 3], part["size_mm"][(axis + 2) % 3]
+            text += ["", f"X (over {across:g}) and Y (over {up:g}) in mm from the corner at the part's (−, −), "
+                         f"seen from its {view} face.", "",
+                     "| # | X | Y | hole | kind | depth | from | joint | id | screw |",
+                     "|---|---|---|---|---|---|---|---|---|---|"]
+            for k, row in enumerate([r for r in part["holes"] if r["view"] == view]):
+                depth = "through" if row["depth_mm"] is None else f"{row['depth_mm']:g}"
+                text.append("| " + " | ".join([
+                    str(k + 1), f"{row['x_mm']:.2f}", f"{row['y_mm']:.2f}", row["size"], row["kind"], depth,
+                    row["face"], row["joint"], row["hole"], row["screw"] or "—"]) + " |")
+    if data["joints"]:
+        text += ["", "### Joints", "",
+                 "| joint | under the heads | through | threads in | screws | torque N·m | engagement mm | order |",
+                 "|---|---|---|---|---|---|---|---|"]
+        for row in data["joints"]:
+            lo, hi = row["torque_nm"]
+            need = "" if row["min_engagement_mm"] is None else f" (needs {row['min_engagement_mm']:g})"
+            text.append("| " + " | ".join([
+                row["name"], row["heads"], ", ".join(row["through"]) or "—", row["threads"],
+                f"{row['qty']} × {row['screw']}", f"{lo:g}" if lo == hi else f"{lo:g}–{hi:g}",
+                f"{row['engagement_mm']:.1f}{need}", ", ".join(row["order"])]) + " |")
+    if data["findings"]:
+        text += ["", "### Findings", ""]
+        text += [f"- **{f['severity']}** `{f['code']}` — {f['message']}" for f in data["findings"]]
+    return "\n".join(text) + "\n"
+
+
+def export_fabrication_sheet(path: Union[str, Path], scene, *, format: Optional[str] = None,
+                             title: Optional[str] = None) -> None:
+    """The made parts as a shop is asked for them: every part on the bill
+    that `bt.parts.fabricate` identified, with its material, thickness,
+    size and mass, and — for a plate — its hole table (`hole_table`); the
+    joints those holes are for (`joints`), with the screw, the torque and
+    the thread engagement; and what `check_joints` finds. Markdown, or
+    CSV (one line per hole) by `format` or the file's suffix. It states
+    what botrail knows and no more: nominal positions, no tolerances."""
+    path = Path(path)
+    fmt = (format or path.suffix.lstrip(".")).lower()
+    if fmt not in ("md", "markdown", "csv"):
+        raise ValueError("fabrication sheet format must be md or csv")
+    data = _fabrication(scene)
+    if fmt == "csv":
+        import csv
+
+        head = ["part", "model", "material", "thickness_mm", "joint", "hole", "x_mm", "y_mm", "view", "face",
+                "kind", "size", "depth_mm", "screw"]
+        with path.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(head)
+            for part in data["parts"]:
+                for row in part["holes"] or []:
+                    writer.writerow([
+                        part["name"], part["model"] or "", part.get("material", ""),
+                        "" if part.get("thickness_mm") is None else _plain(part["thickness_mm"]),
+                        row["joint"], row["hole"], f"{row['x_mm']:.3f}", f"{row['y_mm']:.3f}", row["view"],
+                        row["face"], row["kind"], row["size"],
+                        "" if row["depth_mm"] is None else f"{row['depth_mm']:g}", row["screw"] or ""])
+        return
+    # On its own the sheet's parts are one level up from where a report nests them.
+    body = _fabrication_markdown(data).replace("\n### ", "\n## ")
+    path.write_text(f"# Fabricated parts — {title or 'cell'}\n\n" + body, encoding="utf-8")
+
+
+def fabrication_section(scene, *, title: str = "Fabricated parts") -> dict:
+    """The made parts as a section of a cell report
+    (`scene.cell_report(..., sections=[...])`): what
+    `export_fabrication_sheet` writes, as Markdown and as JSON."""
+    data = _fabrication(scene)
+    return {"title": title, "markdown": _fabrication_markdown(data), "json": data}
 
 
 # ----------------------------------------------------------------- driver

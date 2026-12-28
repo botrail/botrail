@@ -410,6 +410,9 @@ runs.errors
 
 * `bt.io.stuck(name, value)` — the contact is stuck: a sensor ignores its
   geometry, an internal signal drops every `set` a program makes on it.
+  A linear axis's stop (`<axis>/<stop>`, a cylinder's auto switch) is a
+  limit switch with a wire and sticks the same way: the rod still
+  arrives, and the program that reads the switch never sees it.
 * `bt.io.node_down(node)` — a controller or a station dropped off the
   bus: every sensor or signal input wired on it (and on the stations
   uplinked to it) opens, each with its own binding's polarity — the

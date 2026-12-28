@@ -255,6 +255,128 @@ def test_parts_round_trip_through_project_and_generated_python(tmp_path: Path) -
     assert bt.Scene.load_project(tmp_path / "old.botrail").parts() == []
 
 
+# ------------------------------------------------------------ items
+
+
+def test_an_item_is_a_line_with_no_resident() -> None:
+    """What is bought but has no body in the scene — bolts, a fitting — is
+    an item: a line under a name of its own, its unit the name's prefix,
+    its life its parent's."""
+    scene = cell()
+    assert scene.set_part("fence/hardware/bolts", kind="item", parent="fence", model="M8x20", qty=12) == "item"
+    assert "fence/hardware/bolts" not in scene.obstacle_names
+    entry = scene.part("fence/hardware/bolts")
+    assert (entry["kind"], entry["parent"], entry["qty"], entry["generator"]) == ("item", "fence", 12, None)
+    row = rows_by_names(scene.bom())[("fence/hardware/bolts",)]
+    assert (row["category"], row["model"], row["qty"]) == ("part", "M8x20", 12)
+    assert row["targets"] == [{"kind": "item", "name": "fence/hardware/bolts", "derived": False}]
+    # Once it is there the name is its: a re-pin keeps the parent.
+    assert scene.set_part("fence/hardware/bolts", model="M8x25", qty=12) == "item"
+    assert scene.part("fence/hardware/bolts")["parent"] == "fence"
+    # A unit of nothing but items needs nothing in the scene.
+    scene.set_part("pneumatics/manifold", kind="item", manufacturer="SMC", model="SS5Y5-20-08")
+    assert scene.part("pneumatics/manifold")["parent"] is None
+
+    # One article is one line: what stands in the scene takes the pin.
+    with pytest.raises(ValueError, match="is a device"):
+        scene.set_part("belt", kind="item", model="X")
+    with pytest.raises(ValueError, match="ancestor of its name"):
+        scene.set_part("spares/bolts", kind="item", parent="fence", model="X")
+    with pytest.raises(ValueError, match="not a resident or a group"):
+        scene.set_part("ghost/bolts", kind="item", parent="ghost", model="X")
+    with pytest.raises(ValueError, match="parent= is an item's"):
+        scene.set_part("table_a", parent="fence", model="X")
+    with pytest.raises(ValueError, match='kind="item"'):
+        scene.set_part("ghost", model="X")
+
+    # The fence goes, its bolts go; the manifold stands by itself.
+    for i in range(3):
+        scene.remove_obstacle(f"fence/panel_{i}")
+    assert scene.part("fence/hardware/bolts") is None
+    assert scene.part("pneumatics/manifold") is not None
+    scene.remove_part("pneumatics/manifold")
+    assert scene.parts() == []
+
+
+def test_items_and_generator_records_round_trip(tmp_path: Path) -> None:
+    scene = cell()
+    made = {"height": 2.0, "door": (1, 1), "model": None, "path": [(0.0, 0.0), (1.0, 0.0)], "名前": "柵 \"A\""}
+    scene.set_part("fence", kind="group", model="ST20", qty=3, generator=("fence", made))
+    scene.set_part("fence/hardware/bolts", kind="item", parent="fence", model="M8x20", qty=12)
+    recorded = {"height": 2.0, "door": [1, 1], "model": None, "path": [[0.0, 0.0], [1.0, 0.0]], "名前": "柵 \"A\""}
+    assert scene.part("fence")["generator"] == {"name": "fence", "args": recorded}
+    # How a thing was made is not its identity: a re-pin leaves the record.
+    scene.set_part("fence", kind="group", model="ST25", qty=3)
+    assert scene.part("fence")["generator"]["name"] == "fence"
+    with pytest.raises(ValueError, match="generator must be"):
+        scene.set_part("table_a", model="X", generator="fence")
+    with pytest.raises(ValueError, match="plain JSON"):
+        scene.set_part("table_a", model="X", generator=("made", {"with": object()}))
+    assert scene.part("table_a") is None
+
+    path = tmp_path / "cell.botrail"
+    scene.save_project(path)
+    reloaded = bt.Scene.load_project(path)
+    assert reloaded.parts() == scene.parts()
+    code = reloaded.generate_python()
+    assert 'scene.set_part("fence/hardware/bolts", kind="item", parent="fence", model="M8x20", qty=12)' in code
+    assert 'generator=("fence", json.loads(' in code
+    namespace: dict = {}
+    exec(code.replace("bt.studio(scene)", ""), namespace)  # noqa: S102 — our own generated code
+    assert namespace["scene"].parts() == scene.parts()
+    assert namespace["scene"].bom().rows == scene.bom().rows
+    assert "generator" not in scene.bom().to_csv()
+
+
+def test_the_bill_by_unit(tmp_path: Path) -> None:
+    """The same lines under the unit their names start with, identical
+    products merged within a unit only."""
+    scene = cell()
+    scene.set_part("fence", model="ST20", qty=3, mass_kg=12.0)
+    scene.set_part("fence/hardware/bolts", kind="item", parent="fence", model="M8x20", qty=12, mass_kg=0.02)
+    scene.set_part("belt", kind="device", manufacturer="MISUMI", model="GVL-1200")
+    scene.set_part("belt/hardware/bolts", kind="item", parent="belt", model="M8x20", qty=4, mass_kg=0.02)
+    flat, units = scene.bom(), scene.bom(group_by="unit")
+    assert [row["qty"] for row in flat.rows if row["model"] == "M8x20"] == [16]
+    assert {row["unit"]: row["qty"] for row in units.rows if row["model"] == "M8x20"} == {"fence": 12, "belt": 4}
+    assert all("unit" not in row for row in flat.rows)
+    # A robot is its own unit, the controller it needs under it.
+    assert [row["names"] for row in units.rows if row["unit"] == "simple_arm"] == [
+        ["simple_arm"], ["simple_arm/controller"]]
+    assert sum(row["qty"] for row in units.rows) == sum(row["qty"] for row in flat.rows)
+    assert units.total("mass_kg") == pytest.approx(flat.total("mass_kg"))
+    assert units.to_csv().splitlines()[0].startswith("unit,category,manufacturer,model,")
+    assert units.to_markdown().splitlines()[0].startswith("| # | unit | category |")
+    assert json.loads(units.to_json())["rows"][0]["unit"] == "simple_arm"
+    assert flat.to_csv().splitlines()[0].startswith("category,")
+    # Two segments deep the hardware is a unit of its own.
+    deeper = scene.bom(group_by="unit", depth=2)
+    assert {row["unit"] for row in deeper.rows if row["model"] == "M8x20"} == {"fence/hardware", "belt/hardware"}
+    scene.export_bom(tmp_path / "units.csv", group_by="unit")
+    assert (tmp_path / "units.csv").read_text() == units.to_csv()
+    with pytest.raises(ValueError, match="group_by"):
+        scene.bom(group_by="category")
+    with pytest.raises(ValueError, match="depth"):
+        scene.bom(group_by="unit", depth=0)
+
+
+def test_a_cylinder_is_one_line() -> None:
+    """The cylinder is one article: its part is the device's, and its barrel
+    and rod are that line's body — no second, unidentified axis."""
+    scene = bt.Scene(bt.Robot.from_urdf(EXAMPLES / "assets" / "simple_arm.urdf"))
+    bt.parts.cylinder(scene, "clamp", (0.3, 0.0, 0.5), stroke=0.05, model="CDQ2B25-50D", manufacturer="SMC")
+    bt.parts.stopper(scene, "stop", (1.0, 0.0, 0.5))
+    by = rows_by_names(scene.bom())
+    clamp = by[("clamp",)]
+    assert (clamp["category"], clamp["manufacturer"], clamp["model"]) == ("actuator.cylinder", "SMC", "CDQ2B25-50D")
+    assert clamp["attributes"]["stroke_mm"] == 50.0 and clamp["targets"][0]["kind"] == "device"
+    assert not any(name.startswith("clamp/") for names in by for name in names)
+    # An unnamed one is still one line — the to-do says which.
+    assert by[("stop",)]["category"] == "actuator.stopper"
+    assert [row["names"] for row in scene.bom().unidentified() if row["category"].startswith("actuator")] == [["stop"]]
+    assert not any(row["category"] == "axis.linear" for row in scene.bom().rows)
+
+
 # ------------------------------------------------------------ the demo
 
 

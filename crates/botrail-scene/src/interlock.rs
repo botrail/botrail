@@ -302,9 +302,9 @@ fn condition_inputs(c: &Condition, out: &mut Vec<(String, bool, bool, Option<boo
 
 /// The lanes to pin so `c` can never hold: one deniable term of an AND,
 /// every alternative of an OR, the contact itself for a level or an edge.
-/// `pinnable` says whether a name is a lane a fault can pin (a sensor or
-/// an internal signal), or why not. `Err` carries why the condition
-/// cannot be denied.
+/// `pinnable` says whether a name is a lane a fault can pin (a sensor, a
+/// linear axis's stop or an internal signal), or why not. `Err` carries
+/// why the condition cannot be denied.
 fn deny(
     c: &Condition,
     pinnable: &dyn Fn(&str) -> Result<(), String>,
@@ -725,11 +725,11 @@ impl Scene {
                 .find(|d| name.starts_with(&format!("{}/", d.name)))
                 .map(|d| d.name.clone())
         };
-        // What a fault can pin: a sensor or an internal signal (what
-        // `Scenario.faults` accepts) — not a device's lane, which the
-        // plant drives.
+        // What a fault can pin: a sensor, a linear axis's stop (its limit
+        // switch) or an internal signal (what `Scenario.faults` accepts)
+        // — not another lane of a device, which the plant drives.
         let pinnable = |name: &str| -> Result<(), String> {
-            if is_sensor(name) || is_signal(name) {
+            if is_sensor(name) || is_signal(name) || self.is_axis_stop(name) {
                 Ok(())
             } else if is_stop_lane(name)
                 || device_of_lane(name).is_some()
@@ -820,8 +820,9 @@ impl Scene {
                 let inputs: Vec<InputRef> = read
                     .into_iter()
                     .map(|(name, device_done, robot_done, pin)| {
-                        let pinnable_lane =
-                            !device_done && !robot_done && (is_sensor(&name) || is_signal(&name));
+                        let pinnable_lane = !device_done
+                            && !robot_done
+                            && (is_sensor(&name) || is_signal(&name) || self.is_axis_stop(&name));
                         let pin = if pinnable_lane { pin } else { None };
                         let (kind, written_by, address) = if robot_done {
                             (InputKind::Robot, Vec::new(), None)
@@ -1386,5 +1387,58 @@ mod tests {
         assert!(idle.undeniable.as_deref().unwrap().contains("first step"));
         // The fields ride along in the JSON the Python side reads.
         assert!(table.to_json().contains("\"denial\""));
+    }
+
+    /// A linear axis's stop is its limit switch: a wire a scenario can
+    /// break, so the row it guards is denied by pinning it — while the
+    /// table still reads the lane as the device's, traced to its commands.
+    #[test]
+    fn a_stop_of_a_linear_axis_is_a_pin() {
+        use crate::seq::{Device, DeviceCommand, DeviceKind};
+        let mut scene = arm();
+        scene.define_signal("go", false);
+        scene.upsert_device(Device {
+            name: "gate".into(),
+            kind: DeviceKind::LinearAxis {
+                objects: Vec::new(),
+                axis: nalgebra::Unit::new_normalize(nalgebra::Vector3::z()),
+                speed: 0.5,
+                position: 0.0,
+                range: (0.0, 0.3),
+                stops: vec![("closed".into(), 0.0), ("open".into(), 0.3)],
+                coils: Vec::new(),
+                encoder: false,
+                tray: None,
+            },
+        });
+        scene.upsert_sequence(Sequence {
+            name: "cell".to_string(),
+            steps: vec![
+                step(
+                    "close",
+                    vec![Action::Device {
+                        device: "gate".into(),
+                        command: DeviceCommand::MoveToStop("closed".into()),
+                    }],
+                    sig("gate/closed"),
+                ),
+                step(
+                    "release",
+                    vec![Action::Set {
+                        signal: "go".to_string(),
+                        value: true,
+                    }],
+                    Condition::Immediately,
+                ),
+            ],
+        });
+        let table = scene.interlock_table(None).unwrap();
+        let release = table.rows.iter().find(|r| r.step == "release").unwrap();
+        assert_eq!(release.denial, vec![("gate/closed".to_string(), false)]);
+        assert_eq!(release.undeniable, None);
+        let input = &release.inputs[0];
+        assert!(matches!(input.kind, InputKind::DeviceLane));
+        assert_eq!(input.pin, Some(false));
+        assert_eq!(input.written_by, vec!["cell/close".to_string()]);
     }
 }

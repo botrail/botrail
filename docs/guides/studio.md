@@ -68,6 +68,10 @@ wears what it is: the model badge on a catalog arm (`UR5e`), on the tool
 welded to it and the controller it needs — two rows under the arm, since
 the bill names them (`arm/tool`, `arm/controller`) though nothing in the
 scene draws them — on a generated conveyor, a pinned group, an I/O node.
+An [item](parts-and-bom.md#items-what-is-bought-but-has-no-body) — the
+bolts of a frame, a fitting — is a row too, where its name puts it
+(🔩 `bolts` under `guard › hardware`): a line of the bill with nothing to
+move, so selecting it opens its PART card and no gizmo.
 The badges are read off `scene.bom()` as the host derives it, never
 guessed from the tree, so they cannot disagree with the exported BOM; a
 line nobody has identified yet wears an amber **?** — the rows

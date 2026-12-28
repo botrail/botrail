@@ -850,6 +850,7 @@ mod tests {
                 stops: Vec::new(),
                 coils: Vec::new(),
                 encoder: false,
+                tray: None,
             },
         });
         // Declared bodies keep their word.

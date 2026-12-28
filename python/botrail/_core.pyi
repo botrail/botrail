@@ -421,6 +421,7 @@ class Scene:
     def obstacle_bounds(
         self, name: str
     ) -> tuple[tuple[float, float, float], tuple[float, float, float]]: ...
+    def obstacle_box(self, name: str) -> Optional[tuple[float, float, float]]: ...
     def attach(
         self,
         name: str,
@@ -966,6 +967,8 @@ class Scene:
         stops: Optional[dict[str, float]] = None,
         coils: Optional[dict[str, str]] = None,
         encoder: bool = False,
+        tray_position: Optional[tuple[float, float, float]] = None,
+        tray_size: Optional[tuple[float, float, float]] = None,
     ) -> None: ...
     def add_vehicle(
         self,
@@ -1084,13 +1087,21 @@ class Scene:
         description: Optional[str] = None,
         qty: int = 1,
         attributes: Optional[dict[str, Union[float, str]]] = None,
+        parent: Optional[str] = None,
+        generator: Optional[tuple[str, dict[str, Any]]] = None,
         **extra: Union[float, str],
     ) -> str: ...
     def remove_part(self, name: str) -> None: ...
     def part(self, name: str) -> Optional[dict[str, Any]]: ...
     def parts(self) -> list[dict[str, Any]]: ...
-    def bom(self) -> "Bom": ...
-    def export_bom(self, path: Union[str, Path], format: Optional[str] = None) -> None: ...
+    def bom(self, group_by: Optional[str] = None, depth: int = 1) -> "Bom": ...
+    def export_bom(
+        self,
+        path: Union[str, Path],
+        format: Optional[str] = None,
+        group_by: Optional[str] = None,
+        depth: int = 1,
+    ) -> None: ...
     def plcopen(
         self,
         sequences: Optional[list[str]] = None,

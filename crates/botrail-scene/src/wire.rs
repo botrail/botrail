@@ -1295,6 +1295,10 @@ pub enum DeviceKindMsg {
         /// Records the actual position as the word lane `<name>.encoder`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         encoder: bool,
+        /// A lifter's tray: a box in the world at `position = 0`, riding
+        /// the axis, whose floor raises the loose parts it meets.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tray: Option<VehicleTrayMsg>,
     },
     /// Feeds parked carriers onto the line every `interval` seconds.
     Source {
@@ -3897,6 +3901,7 @@ pub fn device_msg(device: &Device) -> DeviceMsg {
                 stops,
                 coils,
                 encoder,
+                tray,
             } => DeviceKindMsg::LinearAxis {
                 objects: objects.clone(),
                 axis: [axis.x, axis.y, axis.z],
@@ -3918,6 +3923,10 @@ pub fn device_msg(device: &Device) -> DeviceMsg {
                     })
                     .collect(),
                 encoder: *encoder,
+                tray: tray.as_ref().map(|(pose, size)| VehicleTrayMsg {
+                    pose: PoseMsg::from(pose),
+                    size: [size.x, size.y, size.z],
+                }),
             },
             DeviceKind::Source {
                 pool,
@@ -4063,6 +4072,7 @@ pub fn device_from_msg(msg: &DeviceMsg) -> Device {
                 stops,
                 coils,
                 encoder,
+                tray,
             } => DeviceKind::LinearAxis {
                 objects: objects.clone(),
                 axis: nalgebra::Unit::try_new(Vector3::new(axis[0], axis[1], axis[2]), 1e-9)
@@ -4076,6 +4086,12 @@ pub fn device_from_msg(msg: &DeviceMsg) -> Device {
                     .map(|c| (c.coil.clone(), c.stop.clone()))
                     .collect(),
                 encoder: *encoder,
+                tray: tray.as_ref().map(|t| {
+                    (
+                        (&t.pose).into(),
+                        Vector3::new(t.size[0], t.size[1], t.size[2]),
+                    )
+                }),
             },
             DeviceKindMsg::Source {
                 pool,

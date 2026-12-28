@@ -2192,6 +2192,17 @@
               "items": {
                 "$ref": "#/$defs/LiftStopMsg"
               }
+            },
+            "tray": {
+              "description": "A lifter's tray: a box in the world at `position = 0`, riding\nthe axis, whose floor raises the loose parts it meets.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/VehicleTrayMsg"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [
@@ -5393,11 +5404,29 @@
       ]
     },
     "PartEntry": {
-      "description": "One authored part pinning: `part` describes the resident (or group)\n`target` of kind `kind`.",
+      "description": "One authored part pinning: `part` describes the resident (or group)\n`target` of kind `kind` — or, for an [item](PartTargetKind::Item), the\narticle `target` names by itself.",
       "type": "object",
       "properties": {
+        "generator": {
+          "description": "The generator that made what this entry is pinned to, when it\nrecorded itself.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PartGenerator"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "kind": {
           "$ref": "#/$defs/PartTargetKind"
+        },
+        "parent": {
+          "description": "An item's parent: the resident or group it belongs to, an ancestor\nof its name (`guard` for `guard/hardware/bolts`). The item leaves\nthe bill when its parent leaves the scene. `None` is an item that\nstands by itself, there until it is removed.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "part": {
           "$ref": "#/$defs/Part"
@@ -5410,6 +5439,25 @@
         "target",
         "kind",
         "part"
+      ]
+    },
+    "PartGenerator": {
+      "description": "How the thing behind a pin was made: the generator that built it and\nthe arguments it was called with, as plain JSON — what building it\nagain with one argument changed needs (`bt.parts.rebuild`). It is not\nidentity: re-pinning the part leaves it in place, and no table of the\nbill shows it.",
+      "type": "object",
+      "properties": {
+        "args": {
+          "description": "Its arguments by keyword.",
+          "type": "object",
+          "additionalProperties": true,
+          "default": {}
+        },
+        "name": {
+          "description": "The generator's name (`frame_unit`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
       ]
     },
     "PartTargetKind": {
@@ -5449,6 +5497,11 @@
           "description": "An end-effector in a robot's tool stack, by the name its BOM row\ncarries (`<robot>/tool`, `<robot>/tool2`, `<robot>/tool/tool3` for\na tool that is itself a stack). A catalog tool brings its own\nidentity; a made one — a bracket welded on from a URDF string —\ngets it pinned here.",
           "type": "string",
           "const": "tool"
+        },
+        {
+          "description": "An article with no body in the scene, under the name its entry gives\nit — a lot of bolts, a fitting, a part inside an imported assembly.\nNothing stands for it but the entry itself; a\n[`parent`](PartEntry::parent) ties its life to a resident or group.",
+          "type": "string",
+          "const": "item"
         }
       ]
     },

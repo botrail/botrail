@@ -24,6 +24,14 @@
 //! the to-do list of a purchasing sheet), plus every obstacle or group a
 //! part was pinned to. Bare obstacles are geometry (scenery, stock, a
 //! workpiece pool) and are not listed unless the user says they are parts.
+//!
+//! What is bought but has no body in the scene — the bolts and nuts a
+//! bracket takes, a fitting, a part that came in inside a CAD assembly —
+//! is an *item* ([`PartTargetKind::Item`], [`Scene::set_item`]): a line of
+//! the bill under a name of its own, with no resident standing for it.
+//! The one tree is the name tree: an item's unit is its name's prefix
+//! (`guard/hardware/bolts` is the guard's), and [`Scene::bom_by_unit`]
+//! reads the same prefixes to lay the bill out unit by unit.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -186,6 +194,11 @@ pub enum PartTargetKind {
     /// identity; a made one — a bracket welded on from a URDF string —
     /// gets it pinned here.
     Tool,
+    /// An article with no body in the scene, under the name its entry gives
+    /// it — a lot of bolts, a fitting, a part inside an imported assembly.
+    /// Nothing stands for it but the entry itself; a
+    /// [`parent`](PartEntry::parent) ties its life to a resident or group.
+    Item,
 }
 
 impl PartTargetKind {
@@ -201,6 +214,7 @@ impl PartTargetKind {
             PartTargetKind::IoNode => "io_node",
             PartTargetKind::Tool => "tool",
             PartTargetKind::Route => "route",
+            PartTargetKind::Item => "item",
         }
     }
 
@@ -216,13 +230,32 @@ impl PartTargetKind {
             "io_node" => PartTargetKind::IoNode,
             "tool" => PartTargetKind::Tool,
             "route" => PartTargetKind::Route,
+            "item" => PartTargetKind::Item,
             _ => return None,
         })
     }
 }
 
+/// How the thing behind a pin was made: the generator that built it and
+/// the arguments it was called with, as plain JSON — what building it
+/// again with one argument changed needs (`bt.parts.rebuild`). It is not
+/// identity: re-pinning the part leaves it in place, and no table of the
+/// bill shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PartGenerator {
+    /// The generator's name (`frame_unit`).
+    pub name: String,
+    /// Its arguments by keyword.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(type = "Record<string, unknown>"))]
+    pub args: serde_json::Map<String, serde_json::Value>,
+}
+
 /// One authored part pinning: `part` describes the resident (or group)
-/// `target` of kind `kind`.
+/// `target` of kind `kind` — or, for an [item](PartTargetKind::Item), the
+/// article `target` names by itself.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(export))]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -230,6 +263,16 @@ pub struct PartEntry {
     pub target: String,
     pub kind: PartTargetKind,
     pub part: Part,
+    /// An item's parent: the resident or group it belongs to, an ancestor
+    /// of its name (`guard` for `guard/hardware/bolts`). The item leaves
+    /// the bill when its parent leaves the scene. `None` is an item that
+    /// stands by itself, there until it is removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// The generator that made what this entry is pinned to, when it
+    /// recorded itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generator: Option<PartGenerator>,
 }
 
 /// One thing a BOM row stands for: the `(kind, name)` a part is pinned to
@@ -254,6 +297,10 @@ type MergeKey = (String, Option<String>, Option<String>, Option<String>);
 /// resident names kept for traceability.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BomRow {
+    /// The unit the line belongs to — the head of its names — in a bill
+    /// laid out by unit ([`Scene::bom_by_unit`]); `None` in the flat bill.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
     /// Never empty: the part's own category or the one its resident kind
     /// implies (`manipulator`, `tool`, `conveyor`, `sensor.photoelectric`,
     /// `plc`, ..., `part` for a bare identified obstacle).
@@ -283,6 +330,7 @@ pub struct BomRow {
 impl BomRow {
     fn from_part(kind: PartTargetKind, category: &str, name: &str, part: &Part) -> BomRow {
         BomRow {
+            unit: None,
             category: part
                 .category
                 .clone()
@@ -388,25 +436,40 @@ impl Bom {
         self.rows.iter().filter(|r| r.is_unidentified()).collect()
     }
 
+    /// Whether this bill is laid out by unit — its tables then lead with
+    /// a `unit` column.
+    pub fn by_unit(&self) -> bool {
+        self.rows.iter().any(|row| row.unit.is_some())
+    }
+
     fn header(&self) -> Vec<String> {
-        let mut columns: Vec<String> = [
-            "category",
-            "manufacturer",
-            "model",
-            "catalog",
-            "qty",
-            "description",
-            "names",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+        let mut columns: Vec<String> = Vec::new();
+        if self.by_unit() {
+            columns.push("unit".to_string());
+        }
+        columns.extend(
+            [
+                "category",
+                "manufacturer",
+                "model",
+                "catalog",
+                "qty",
+                "description",
+                "names",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
         columns.extend(self.attribute_keys());
         columns
     }
 
     fn cells(&self, row: &BomRow) -> Vec<String> {
-        let mut cells = vec![
+        let mut cells = Vec::new();
+        if self.by_unit() {
+            cells.push(row.unit.clone().unwrap_or_default());
+        }
+        cells.extend([
             row.category.clone(),
             row.manufacturer.clone().unwrap_or_default(),
             row.model.clone().unwrap_or_default(),
@@ -417,7 +480,7 @@ impl Bom {
             row.qty.to_string(),
             row.description.clone().unwrap_or_default(),
             row.names.join("; "),
-        ];
+        ]);
         for key in self.attribute_keys() {
             cells.push(
                 row.attributes
@@ -529,8 +592,19 @@ fn trim_float(value: f64) -> String {
     }
 }
 
-/// Where a scene name resolves for part pinning.
+/// Where a scene name resolves for part pinning: the residents and groups
+/// of that name, and the item of that name if one has been added.
 fn resolve_hits(scene: &Scene, target: &str) -> Vec<PartTargetKind> {
+    let mut hits = resident_hits(scene, target);
+    if target_exists(scene, target, PartTargetKind::Item) {
+        hits.push(PartTargetKind::Item);
+    }
+    hits
+}
+
+/// The residents and groups a name stands for — everything with a body or
+/// a line of its own in the scene; an item is neither.
+fn resident_hits(scene: &Scene, target: &str) -> Vec<PartTargetKind> {
     let mut hits = Vec::new();
     if scene.robot_index(target).is_some() {
         hits.push(PartTargetKind::Robot);
@@ -564,12 +638,11 @@ fn resolve_hits(scene: &Scene, target: &str) -> Vec<PartTargetKind> {
     if tool_row_names(scene).iter().any(|n| n == target) {
         hits.push(PartTargetKind::Tool);
     }
-    let prefix = format!("{target}/");
     let exact = scene.obstacles().iter().any(|o| o.name == target);
     let group = scene
         .obstacles()
         .iter()
-        .any(|o| o.name.starts_with(&prefix));
+        .any(|o| crate::name_under(&o.name, target));
     // A name that is both an obstacle and the parent of others is the
     // whole assembly — the exact prim is one piece of it.
     match (exact, group) {
@@ -689,6 +762,7 @@ fn controller_word_at(name: &str) -> Option<usize> {
 fn controller_row(robot: &crate::SceneRobot) -> BomRow {
     let name = format!("{}/controller", robot.name);
     let mut row = BomRow {
+        unit: None,
         category: "robot_controller".into(),
         names: vec![name.clone()],
         manufacturer: None,
@@ -786,14 +860,39 @@ fn target_exists(scene: &Scene, target: &str, kind: PartTargetKind) -> bool {
                     .iter()
                     .any(|s| s.name() == target)
         }
-        PartTargetKind::Group => {
-            let prefix = format!("{target}/");
-            scene
-                .obstacles()
-                .iter()
-                .any(|o| o.name.starts_with(&prefix))
-        }
+        PartTargetKind::Group => scene
+            .obstacles()
+            .iter()
+            .any(|o| crate::name_under(&o.name, target)),
+        // An item is its own entry: it exists once it has been added.
+        PartTargetKind::Item => scene
+            .parts
+            .iter()
+            .any(|p| p.kind == PartTargetKind::Item && p.target == target),
     }
+}
+
+/// Whether an entry still has something to stand on: its target, or — for
+/// an item, which is its own target — the parent it was given.
+fn entry_stands(scene: &Scene, entry: &PartEntry) -> bool {
+    match entry.kind {
+        PartTargetKind::Item => entry
+            .parent
+            .as_deref()
+            .is_none_or(|parent| !resident_hits(scene, parent).is_empty()),
+        kind => target_exists(scene, &entry.target, kind),
+    }
+}
+
+/// The unit a line belongs to: the first `depth` segments of its name
+/// (`guard` for `guard/hardware/bolts`; a USD prim path's leading slash
+/// is not a segment). A shorter name is its own unit.
+fn unit_of(name: &str, depth: usize) -> String {
+    name.trim_start_matches('/')
+        .split('/')
+        .take(depth.max(1))
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// The category a resident kind implies when its part states none. The
@@ -921,6 +1020,7 @@ impl RobotWalk<'_> {
                 let target = self.target(name);
                 self.lines.push(RobotLine {
                     row: BomRow {
+                        unit: None,
                         category: meta
                             .category
                             .clone()
@@ -990,6 +1090,7 @@ impl RobotWalk<'_> {
                 let target = self.target(name);
                 self.lines.push(RobotLine {
                     row: BomRow {
+                        unit: None,
                         category: role_category.to_string(),
                         names: vec![name.to_string()],
                         manufacturer: None,
@@ -1135,7 +1236,8 @@ impl Scene {
                     [] => {
                         return Err(SceneError::BadPart(format!(
                             "`{target}` is not a robot, tool, device, sensor, camera, lidar, \
-                             I/O node, obstacle or obstacle group in this scene"
+                             I/O node, obstacle or obstacle group in this scene (an article \
+                             with no body there is an item: kind=\"item\")"
                         )))
                     }
                     many => {
@@ -1157,13 +1259,18 @@ impl Scene {
     /// space (robot, device, sensor, I/O node, obstacle, group of
     /// obstacles under `<name>/`); a name that lives in several is an
     /// error asking for the kind. Re-pinning the same target replaces the
-    /// part.
+    /// part. `kind = Item` adds the item if there is none of that name
+    /// ([`Scene::set_item`], without a parent).
     pub fn set_part(
         &mut self,
         target: &str,
         kind: Option<PartTargetKind>,
         part: Part,
     ) -> Result<PartTargetKind, SceneError> {
+        if kind == Some(PartTargetKind::Item) {
+            self.set_item(target, None, part)?;
+            return Ok(PartTargetKind::Item);
+        }
         let kind = self.part_target_kind(target, kind)?;
         if part.qty == 0 {
             return Err(SceneError::BadPart(format!(
@@ -1180,9 +1287,92 @@ impl Scene {
                 target: target.to_string(),
                 kind,
                 part,
+                parent: None,
+                generator: None,
             }),
         }
         Ok(kind)
+    }
+
+    /// Adds an item — an article with no body in the scene — to the bill
+    /// under `name`, or replaces the part of the item of that name. The
+    /// name places it: its unit is the name's prefix
+    /// (`guard/hardware/bolts`). `parent` names the resident or group it
+    /// belongs to, which must be an ancestor of the name; the item then
+    /// leaves the bill when its parent leaves the scene. Without one a new
+    /// item stands by itself, and an existing one keeps the parent it has.
+    ///
+    /// A name that already stands for a resident or a group is refused:
+    /// one article is one line, pinned to what is there.
+    pub fn set_item(
+        &mut self,
+        name: &str,
+        parent: Option<&str>,
+        part: Part,
+    ) -> Result<(), SceneError> {
+        if name.is_empty() {
+            return Err(SceneError::BadPart("an item needs a name".to_string()));
+        }
+        if part.qty == 0 {
+            return Err(SceneError::BadPart(format!(
+                "part `{name}`: qty must be at least 1"
+            )));
+        }
+        if let Some(kind) = resident_hits(self, name).first() {
+            let kind = kind.as_str();
+            return Err(SceneError::BadPart(format!(
+                "`{name}` is a {kind} in this scene — pin the part to it (kind=\"{kind}\") \
+                 rather than adding an item of the same name"
+            )));
+        }
+        if let Some(parent) = parent {
+            item_parent_ok(self, name, parent)?;
+        }
+        match self
+            .parts
+            .iter_mut()
+            .find(|p| p.kind == PartTargetKind::Item && p.target == name)
+        {
+            Some(slot) => {
+                slot.part = part;
+                if let Some(parent) = parent {
+                    slot.parent = Some(parent.to_string());
+                }
+            }
+            None => self.parts.push(PartEntry {
+                target: name.to_string(),
+                kind: PartTargetKind::Item,
+                part,
+                parent: parent.map(str::to_string),
+                generator: None,
+            }),
+        }
+        Ok(())
+    }
+
+    /// Records (or, with `None`, forgets) the generator that made what the
+    /// part on `target` is pinned to. `kind` picks the entry when the name
+    /// carries several.
+    pub fn set_part_generator(
+        &mut self,
+        target: &str,
+        kind: Option<PartTargetKind>,
+        generator: Option<PartGenerator>,
+    ) -> Result<(), SceneError> {
+        let mut slots = self
+            .parts
+            .iter_mut()
+            .filter(|p| p.target == target && kind.is_none_or(|k| p.kind == k));
+        match (slots.next(), slots.next()) {
+            (Some(slot), None) => {
+                slot.generator = generator;
+                Ok(())
+            }
+            (None, _) => Err(SceneError::BadPart(format!("no part pinned to `{target}`"))),
+            (Some(_), Some(_)) => Err(SceneError::BadPart(format!(
+                "`{target}` carries several parts; pass kind="
+            ))),
+        }
     }
 
     /// Unpins the part(s) on `target`.
@@ -1199,7 +1389,11 @@ impl Scene {
     /// resolve.
     pub fn set_parts(&mut self, parts: Vec<PartEntry>) -> Result<(), SceneError> {
         for entry in &parts {
-            if !target_exists(self, &entry.target, entry.kind) {
+            if entry.kind == PartTargetKind::Item {
+                if let Some(parent) = &entry.parent {
+                    item_parent_ok(self, &entry.target, parent)?;
+                }
+            } else if !target_exists(self, &entry.target, entry.kind) {
                 return Err(SceneError::BadPart(format!(
                     "part `{}`: no {} of that name",
                     entry.target,
@@ -1211,14 +1405,11 @@ impl Scene {
         Ok(())
     }
 
-    /// Drops pinnings whose target has left the scene. Called by the
-    /// resident removals so a deleted conveyor does not linger on the BOM.
+    /// Drops pinnings whose target has left the scene, and the items whose
+    /// parent has. Called by the resident removals so a deleted conveyor
+    /// does not linger on the BOM.
     pub(crate) fn prune_parts(&mut self) {
-        let keep: Vec<bool> = self
-            .parts
-            .iter()
-            .map(|p| target_exists(self, &p.target, p.kind))
-            .collect();
+        let keep: Vec<bool> = self.parts.iter().map(|p| entry_stands(self, p)).collect();
         let mut it = keep.into_iter();
         self.parts.retain(|_| it.next().unwrap_or(false));
     }
@@ -1263,6 +1454,21 @@ impl Scene {
             {
                 // So does the arm's derived controller line.
                 entry.target = format!("{new}/controller");
+            } else if entry.kind == PartTargetKind::Item {
+                // And the items that belong to it — or, on a robot, to a
+                // line that rides its name (`arm/tool`) — their names
+                // with it.
+                let Some(parent) = entry.parent.as_deref() else {
+                    continue;
+                };
+                let rides = parent == old
+                    || (kind == PartTargetKind::Robot && crate::name_under(parent, old));
+                if rides {
+                    entry.parent = Some(format!("{new}{}", &parent[old.len()..]));
+                    if let Some(rest) = entry.target.strip_prefix(old) {
+                        entry.target = format!("{new}{rest}");
+                    }
+                }
             }
         }
     }
@@ -1274,9 +1480,45 @@ impl Scene {
     /// needs (`<robot>/controller`, unless a `robot_controller` node
     /// declares it), conveyors / axes / vehicles, sensors, I/O nodes —
     /// each once, identified or not — plus every obstacle or group a
-    /// part is pinned to. Identical products merge into one row with the
-    /// quantity summed.
+    /// part is pinned to, and every item. Identical products merge into
+    /// one row with the quantity summed.
     pub fn bom(&self) -> Bom {
+        Bom {
+            rows: merge_rows(self.bom_lines()),
+        }
+    }
+
+    /// The same bill laid out by unit: every line under the unit its name
+    /// starts with — the first `depth` segments (`guard` for
+    /// `guard/hardware/bolts`; a robot is its own unit, with its tools and
+    /// its controller under it) — and identical products merged *within*
+    /// a unit only, so each unit reads as what it is built from. Units
+    /// come in the order their first line does, and every row says which
+    /// one it is ([`BomRow::unit`]).
+    pub fn bom_by_unit(&self, depth: usize) -> Bom {
+        let mut units: Vec<(String, Vec<BomRow>)> = Vec::new();
+        for line in self.bom_lines() {
+            let unit = unit_of(line.names.first().map_or("", String::as_str), depth);
+            match units.iter_mut().find(|(name, _)| *name == unit) {
+                Some((_, lines)) => lines.push(line),
+                None => units.push((unit, vec![line])),
+            }
+        }
+        Bom {
+            rows: units
+                .into_iter()
+                .flat_map(|(unit, lines)| {
+                    merge_rows(lines).into_iter().map(move |mut row| {
+                        row.unit = Some(unit.clone());
+                        row
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    /// One line per thing on the bill, before identical products merge.
+    fn bom_lines(&self) -> Vec<BomRow> {
         let mut lines: Vec<BomRow> = Vec::new();
         let explicit = |kind: PartTargetKind, name: &str| -> Option<&Part> {
             self.parts
@@ -1440,7 +1682,10 @@ impl Scene {
             lines.push(row);
         }
         for entry in &self.parts {
-            if matches!(entry.kind, PartTargetKind::Obstacle | PartTargetKind::Group) {
+            if matches!(
+                entry.kind,
+                PartTargetKind::Obstacle | PartTargetKind::Group | PartTargetKind::Item
+            ) {
                 lines.push(BomRow::from_part(
                     entry.kind,
                     "part",
@@ -1449,25 +1694,36 @@ impl Scene {
                 ));
             }
         }
-        Bom {
-            rows: {
-                // The cables and tubes, derived from the routing plan: the
-                // line by its spec, cut and purchase length on the row; a
-                // part pinned to the route's name overlays the spec's identity.
-                for mut row in crate::routing::bom_rows(self) {
-                    if let Some(part) = row
-                        .names
-                        .first()
-                        .and_then(|n| explicit(PartTargetKind::Route, n))
-                    {
-                        row.apply(part);
-                    }
-                    lines.push(row);
-                }
-                merge_rows(lines)
-            },
+        // The cables and tubes, derived from the routing plan: the line by
+        // its spec, cut and purchase length on the row; a part pinned to
+        // the route's name overlays the spec's identity.
+        for mut row in crate::routing::bom_rows(self) {
+            if let Some(part) = row
+                .names
+                .first()
+                .and_then(|n| explicit(PartTargetKind::Route, n))
+            {
+                row.apply(part);
+            }
+            lines.push(row);
         }
+        lines
     }
+}
+
+/// An item's parent has to be there, and above the item in the name tree.
+fn item_parent_ok(scene: &Scene, name: &str, parent: &str) -> Result<(), SceneError> {
+    if resident_hits(scene, parent).is_empty() {
+        return Err(SceneError::BadPart(format!(
+            "item `{name}`: its parent `{parent}` is not a resident or a group in this scene"
+        )));
+    }
+    if !crate::name_under(name, parent) {
+        return Err(SceneError::BadPart(format!(
+            "item `{name}`: its parent `{parent}` must be an ancestor of its name (`{parent}/…`)"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1546,6 +1802,272 @@ mod tests {
             qty: 1,
             note: note.map(str::to_string),
         }
+    }
+
+    fn item(model: &str, qty: u32) -> Part {
+        Part {
+            model: Some(model.to_string()),
+            qty,
+            ..Part::default()
+        }
+    }
+
+    /// A scene with the two boxes of a `guard` and one of a `base`.
+    fn framed() -> Scene {
+        let mut scene = scene();
+        for name in ["guard/posts/p0", "guard/posts/p1", "base/legs/l0"] {
+            scene
+                .add_obstacle(name, box_geometry(), Isometry3::identity())
+                .unwrap();
+        }
+        scene
+    }
+
+    #[test]
+    fn an_item_is_a_line_with_no_resident() {
+        let mut scene = framed();
+        // Nothing in the scene is called that, and nothing needs to be.
+        scene
+            .set_item("guard/hardware/bolts", Some("guard"), item("CBM6-12", 16))
+            .unwrap();
+        scene
+            .set_item("base/hardware/bolts", Some("base"), item("CBM6-12", 8))
+            .unwrap();
+        let bom = scene.bom();
+        let bolts = bom
+            .rows
+            .iter()
+            .find(|r| r.model.as_deref() == Some("CBM6-12"))
+            .unwrap();
+        // One product, the lots added up, each under its own name.
+        assert_eq!(bolts.qty, 24);
+        assert_eq!(
+            bolts.names,
+            vec![
+                "guard/hardware/bolts".to_string(),
+                "base/hardware/bolts".to_string()
+            ]
+        );
+        assert_eq!(bolts.category, "part");
+        assert!(bolts
+            .targets
+            .iter()
+            .all(|t| t.kind == PartTargetKind::Item && !t.derived));
+        // The name resolves to the item once it is there: a re-pin without
+        // a kind replaces the part and leaves the parent alone.
+        assert_eq!(
+            scene
+                .set_part("guard/hardware/bolts", None, item("CBM6-16", 16))
+                .unwrap(),
+            PartTargetKind::Item
+        );
+        let entry = scene.part("guard/hardware/bolts").unwrap();
+        assert_eq!(entry.part.model.as_deref(), Some("CBM6-16"));
+        assert_eq!(entry.parent.as_deref(), Some("guard"));
+        // So does naming the kind with no parent.
+        scene
+            .set_part(
+                "guard/hardware/bolts",
+                Some(PartTargetKind::Item),
+                item("CBM6-12", 16),
+            )
+            .unwrap();
+        assert_eq!(
+            scene
+                .part("guard/hardware/bolts")
+                .unwrap()
+                .parent
+                .as_deref(),
+            Some("guard")
+        );
+        assert_eq!(scene.parts().len(), 2);
+    }
+
+    #[test]
+    fn an_item_leaves_with_its_parent_and_stands_alone_without_one() {
+        let mut scene = framed();
+        scene
+            .set_item("guard/hardware/bolts", Some("guard"), item("CBM6-12", 16))
+            .unwrap();
+        // A unit of nothing but items: no parent, nothing to outlive.
+        scene
+            .set_item("pneumatics/manifold", None, item("SY5000-8", 1))
+            .unwrap();
+        // The guard loses one post: it is still there, and so are its bolts.
+        scene.remove_obstacle("guard/posts/p0").unwrap();
+        assert_eq!(scene.parts().len(), 2);
+        // It loses the last: the bolts go with it; the manifold stays.
+        scene.remove_obstacle("guard/posts/p1").unwrap();
+        let left: Vec<&str> = scene.parts().iter().map(|p| p.target.as_str()).collect();
+        assert_eq!(left, vec!["pneumatics/manifold"]);
+        scene.remove_part("pneumatics/manifold").unwrap();
+        assert!(scene.parts().is_empty());
+    }
+
+    #[test]
+    fn an_item_is_refused_where_something_already_stands() {
+        let mut scene = framed();
+        // One article, one line: what is there gets the pin.
+        let err = scene
+            .set_item("guard", None, item("X", 1))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is a group"), "{err}");
+        let err = scene
+            .set_item("arm/controller", None, item("X", 1))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is a io_node"), "{err}");
+        // A parent has to exist and to be above the item in the name tree.
+        let err = scene
+            .set_item("guard/hardware/bolts", Some("fence"), item("X", 1))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a resident or a group"), "{err}");
+        let err = scene
+            .set_item("guard/hardware/bolts", Some("base"), item("X", 1))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ancestor"), "{err}");
+        assert!(scene.set_item("", None, item("X", 1)).is_err());
+        assert!(scene.set_item("loose", None, item("X", 0)).is_err());
+        assert!(scene.parts().is_empty());
+        // And a list read back from a project is held to the same.
+        let orphan = PartEntry {
+            target: "guard/hardware/bolts".into(),
+            kind: PartTargetKind::Item,
+            part: item("X", 1),
+            parent: Some("fence".into()),
+            generator: None,
+        };
+        assert!(scene.set_parts(vec![orphan]).is_err());
+    }
+
+    #[test]
+    fn items_ride_a_robot_rename() {
+        let mut scene = framed();
+        scene
+            .set_item("arm/dress_pack", Some("arm"), item("LSH-25", 1))
+            .unwrap();
+        scene
+            .set_item("guard/hardware/bolts", Some("guard"), item("CBM6-12", 16))
+            .unwrap();
+        // An item of the arm's controller line rides the same rename.
+        scene
+            .set_item(
+                "arm/controller/cable",
+                Some("arm/controller"),
+                item("CBL-5M", 1),
+            )
+            .unwrap();
+        assert_eq!(scene.rename_robot(0, "left"), "left");
+        let cable = scene.part("left/controller/cable").unwrap();
+        assert_eq!(cable.parent.as_deref(), Some("left/controller"));
+        let entry = scene.part("left/dress_pack").unwrap();
+        assert_eq!(entry.parent.as_deref(), Some("left"));
+        assert!(scene.part("arm/dress_pack").is_none());
+        assert!(scene.part("guard/hardware/bolts").is_some());
+    }
+
+    #[test]
+    fn a_generator_record_stays_when_the_part_is_repinned() {
+        let mut scene = framed();
+        scene
+            .set_part("guard", None, part("enclosure 965x1000x760"))
+            .unwrap();
+        let mut args = serde_json::Map::new();
+        args.insert("template".into(), "enclosure".into());
+        args.insert("size".into(), serde_json::json!([0.965, 1.0, 0.76]));
+        let record = PartGenerator {
+            name: "frame_unit".into(),
+            args,
+        };
+        scene
+            .set_part_generator("guard", None, Some(record.clone()))
+            .unwrap();
+        // The identity is the user's to overwrite; how it was made is not
+        // identity, and no table shows it.
+        scene.set_part("guard", None, part("our guard")).unwrap();
+        let entry = scene.part("guard").unwrap();
+        assert_eq!(entry.part.model.as_deref(), Some("our guard"));
+        assert_eq!(entry.generator.as_ref(), Some(&record));
+        assert!(!scene.bom().to_csv().contains("frame_unit"));
+        // It needs a pin to ride on.
+        assert!(scene
+            .set_part_generator("base", None, Some(record))
+            .is_err());
+        scene.set_part_generator("guard", None, None).unwrap();
+        assert!(scene.part("guard").unwrap().generator.is_none());
+    }
+
+    #[test]
+    fn the_bill_by_unit_merges_within_a_unit_only() {
+        let mut scene = framed();
+        scene
+            .set_item("guard/hardware/bolts", Some("guard"), item("CBM6-12", 16))
+            .unwrap();
+        scene
+            .set_item("guard/hardware/spare", Some("guard"), item("CBM6-12", 4))
+            .unwrap();
+        scene
+            .set_item("base/hardware/bolts", Some("base"), item("CBM6-12", 8))
+            .unwrap();
+        let mut plate = part("PL-1");
+        plate
+            .attributes
+            .insert("mass_kg".into(), PartAttr::Number(2.5));
+        scene.set_part("base/legs/l0", None, plate).unwrap();
+
+        // The flat bill: one line of bolts.
+        let flat = scene.bom();
+        assert!(!flat.by_unit());
+        let bolts = |bom: &Bom| -> Vec<(Option<String>, u32)> {
+            bom.rows
+                .iter()
+                .filter(|r| r.model.as_deref() == Some("CBM6-12"))
+                .map(|r| (r.unit.clone(), r.qty))
+                .collect()
+        };
+        assert_eq!(bolts(&flat), vec![(None, 28)]);
+
+        // By unit: the guard's two lots are one line of the guard, the
+        // base's its own; the arm is a unit with its controller under it.
+        let by_unit = scene.bom_by_unit(1);
+        assert!(by_unit.by_unit());
+        assert_eq!(
+            bolts(&by_unit),
+            vec![
+                (Some("guard".to_string()), 20),
+                (Some("base".to_string()), 8)
+            ]
+        );
+        let units: Vec<&str> = by_unit
+            .rows
+            .iter()
+            .map(|r| r.unit.as_deref().unwrap())
+            .collect();
+        assert_eq!(units, vec!["arm", "arm", "guard", "base", "base"]);
+        assert_eq!(by_unit.rows[1].names, vec!["arm/controller".to_string()]);
+        // The same things, counted the same.
+        let qty = |bom: &Bom| bom.rows.iter().map(|r| r.qty).sum::<u32>();
+        assert_eq!(qty(&by_unit), qty(&flat));
+        assert_eq!(by_unit.total("mass_kg"), flat.total("mass_kg"));
+        // The tables lead with the unit.
+        let csv = by_unit.to_csv();
+        assert!(
+            csv.starts_with("unit,category,manufacturer,model,catalog,qty,description,names"),
+            "{csv}"
+        );
+        assert!(csv.contains("guard,part,,CBM6-12,,20,,guard/hardware/bolts; guard/hardware/spare"));
+        assert!(flat.to_csv().starts_with("category,"));
+        // Two segments deep, the hardware is a unit of its own.
+        let deeper = scene.bom_by_unit(2);
+        assert!(deeper
+            .rows
+            .iter()
+            .any(|r| r.unit.as_deref() == Some("guard/hardware") && r.qty == 20));
+        assert_eq!(unit_of("/World/Pedestal/top", 1), "World");
+        assert_eq!(unit_of("arm", 3), "arm");
     }
 
     #[test]

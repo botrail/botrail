@@ -22,7 +22,12 @@ coils?: Array<CoilMsg>,
 /**
  * Records the actual position as the word lane `<name>.encoder`.
  */
-encoder?: boolean, } | { "kind": "source", pool: Array<string>, park: PoseMsg, pitch: [number, number, number], pose: PoseMsg, interval: number, running: boolean, } | { "kind": "sink", zone_pose: PoseMsg, zone_size: [number, number, number], source: string, } | { "kind": "vehicle", path: VehiclePathMsg, wheels?: Array<VehicleWheel>, body: Array<string>, speed: number, turn_speed: number, start: string, 
+encoder?: boolean, 
+/**
+ * A lifter's tray: a box in the world at `position = 0`, riding
+ * the axis, whose floor raises the loose parts it meets.
+ */
+tray?: VehicleTrayMsg | null, } | { "kind": "source", pool: Array<string>, park: PoseMsg, pitch: [number, number, number], pose: PoseMsg, interval: number, running: boolean, } | { "kind": "sink", zone_pose: PoseMsg, zone_size: [number, number, number], source: string, } | { "kind": "vehicle", path: VehiclePathMsg, wheels?: Array<VehicleWheel>, body: Array<string>, speed: number, turn_speed: number, start: string, 
 /**
  * May it drive a leg backwards instead of turning around for it?
  */

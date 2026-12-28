@@ -5058,6 +5058,7 @@ pub(crate) fn bom_rows(scene: &Scene) -> Vec<BomRow> {
             }
         }
         rows.push(BomRow {
+            unit: None,
             category: category(
                 spec.map(|s| s.kind).unwrap_or_default(),
                 geometry.as_ref().and_then(|g| g.medium),
@@ -5190,6 +5191,7 @@ pub(crate) fn bom_rows(scene: &Scene) -> Vec<BomRow> {
             attributes.insert("length_m".to_string(), PartAttr::Number(round_m(l)));
         }
         rows.push(BomRow {
+            unit: None,
             category: "cable.carrier".to_string(),
             names: vec![name.clone()],
             manufacturer: manufacturer.map(str::to_string),
@@ -5219,6 +5221,7 @@ pub(crate) fn bom_rows(scene: &Scene) -> Vec<BomRow> {
         }
         let names: Vec<String> = members.into_iter().map(|(n, _)| n).collect();
         rows.push(BomRow {
+            unit: None,
             category: "cable.clamp".to_string(),
             qty: names.len() as u32,
             targets,

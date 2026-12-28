@@ -7,6 +7,7 @@ import {
   identityOf,
   identityText,
   indexBom,
+  itemNames,
   linkTarget,
   partLabel,
   partTitle,
@@ -167,4 +168,17 @@ test("a link is the tool it came with when the bill has that line, else the robo
   // A line the bill does not carry (a machine's mechanism is no article
   // of its own, and neither is what is welded to it) is not invented.
   assert.deepEqual(linkTarget(index, "vf2", { tool: "vf2/tool" }), { kind: "robot", name: "vf2" });
+});
+
+test("the items of the bill are listed by name, and resolve as lines of their own", () => {
+  // Bolts and nuts have no body in the scene: nothing but the bill names them.
+  const lots = indexBom([
+    line({ category: "structure.frame", model: "enclosure", targets: [target("group", "guard")] }),
+    line({ category: "structure.frame.hardware", model: "CBM6-12", qty: 48, targets: [target("item", "guard/hardware/bolts"), target("item", "base/hardware/bolts")] }),
+  ]);
+  assert.deepEqual(itemNames(lots), ["guard/hardware/bolts", "base/hardware/bolts"]);
+  const bolts = identityFor({ type: "line", kind: "item", name: "guard/hardware/bolts" }, lots);
+  assert.equal(bolts?.line.model, "CBM6-12");
+  assert.equal(bolts?.inherited, false);
+  assert.deepEqual(itemNames(index), []);
 });

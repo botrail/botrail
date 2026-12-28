@@ -317,8 +317,10 @@ def _catalog_manifest(ref, revision: Optional[str]) -> dict:
 
 def stuck(name: str, value: bool = False) -> dict:
     """A contact stuck at `value` for the whole run: the sensor's geometry
-    is ignored, a program's `set` on the internal signal is dropped.
-    Pass in `scene.add_scenario(name, faults=[...])`."""
+    is ignored, a program's `set` on the internal signal is dropped, and a
+    linear axis's stop (`<axis>/<stop>` — a cylinder's auto switch) reads
+    `value` wherever the rod is. Pass in `scene.add_scenario(name,
+    faults=[...])`."""
     return {"target": name, "kind": "stuck", "value": bool(value)}
 
 
@@ -332,10 +334,12 @@ def node_down(name: str) -> dict:
 
 
 def open(name: str) -> dict:  # noqa: A001 — the electrical term
-    """An open wire on an input: the level is low, so the functional
-    value follows the point's binding — `False` on a normally-open wiring,
-    `True` on an inverted (NC) one, `False` when unbound. Whether the
-    cell fails safe under the break is what the run then shows."""
+    """An open wire on an input — a sensor, a linear axis's stop or an
+    internal signal a controller reads: the level is low, so the
+    functional value follows the point's binding — `False` on a
+    normally-open wiring, `True` on an inverted (NC) one, `False` when
+    unbound. Whether the cell fails safe under the break is what the run
+    then shows."""
     return {"target": name, "kind": "open"}
 
 

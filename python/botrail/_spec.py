@@ -23,9 +23,11 @@ maker does not write a dimension as it stands, the pack carries a table of
 the codes it writes instead, per part. A dimension that belongs to one part
 rather than to the pack — the widths a fence panel is sold in
 (`widths_mm`), the cut length of an aluminium profile sold by the
-millimetre (`length_mm`, a stepped range) — sits on that component and is
-matched with `choose(name, value, role=...)`. See docs/equipment-catalog.md
-in botrail-catalog-builder.
+millimetre (`length_mm`, a stepped range), or any other axis a part keeps
+for itself (`local`: the two sides a panel is ordered by, the end tap one
+profile of a frame takes) — sits on that component and is matched with
+`choose(name, value, role=...)`. See docs/equipment-catalog.md in
+botrail-catalog-builder.
 """
 
 from __future__ import annotations
@@ -96,12 +98,17 @@ class Spec:
 
     def local(self, role: str, name: str) -> Optional[dict]:
         """A dimension kept on one component, as a param: the cut length of a
-        profile (`length_mm` — min / max / step / default) or the widths a
-        panel is sold in (`widths_mm`, read back as a list of values). None
-        where that part has no such axis."""
+        profile (`length_mm` — min / max / step / default), the widths a
+        panel is sold in (`widths_mm`, read back as a list of values), or an
+        axis the part declares for itself under `local` (a choice or a
+        stepped range, set per instance — a profile's end tap, a panel's
+        two sides). None where that part has no such axis."""
         if not self.has_component(role):
             return None
         component = self.component(role)
+        own = component.get("local")
+        if isinstance(own, dict) and isinstance(own.get(name), dict):
+            return own[name]
         if name == "length_mm" and isinstance(component.get("length_mm"), dict):
             return component["length_mm"]
         if name == "width_mm" and component.get("widths_mm"):
@@ -114,7 +121,8 @@ class Spec:
 
         With `role`, a dimension the pack keeps on that component rather than
         on the pack — a profile's cut length (`length_mm`, sold in a stepped
-        range) or a panel's width (`widths_mm`) — is matched the same way:
+        range), a panel's width (`widths_mm`) or one of the part's own
+        `local` axes — is matched the same way:
         `choose("length_mm", 1140.3, role="profile_3030")` is refused with
         the nearest length on the 0.5 mm grid."""
         param = self.params().get(name)

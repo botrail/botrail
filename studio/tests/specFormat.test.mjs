@@ -76,6 +76,53 @@ test("an arm leads with what the cell asks of it, at most four", () => {
     ["payload_kg", "reach_mm", "repeatability_mm", "mass_kg", "dof", "max_tcp_speed_mps"]);
 });
 
+test("a made plate leads with what it is cut from", () => {
+  const plate = line("fabricated.plate", {
+    length_mm: 1000, mass_kg: 51.724, material: "A5052", thickness_mm: 20, width_mm: 965,
+  });
+  assert.deepEqual(headlineSpecs(plate).map((s) => `${s.label} ${s.value}`),
+    ["material A5052", "thickness 20 mm", "length 1000×965 mm", "mass 51.724 kg"]);
+  // A weldment states its material and nothing to measure.
+  const bracket = line("fabricated", { material: "SS400" });
+  assert.deepEqual(headlineSpecs(bracket).map((s) => `${s.label} ${s.value}`), ["material SS400"]);
+});
+
+test("an air cylinder leads with what it is ordered by, its valve with what it fits", () => {
+  const cylinder = line("actuator.cylinder", {
+    bore_mm: 20, mass_kg: 0.57, mounting: "L", port: "Rc1/8", pressure_max_mpa: 1, pressure_min_mpa: 0.05,
+    rod_mm: 8, solenoid: "double", stroke_mm: 350,
+  });
+  assert.deepEqual(headlineSpecs(cylinder).map((s) => `${s.label} ${s.value}`),
+    ["bore 20 mm", "stroke 350 mm", "rod 8 mm", "mass 0.57 kg"]);
+  const valve = line("pneumatic.valve", {
+    actuation: "double", coils: 2, mass_kg: 0.079, port: "C6", pressure_max_mpa: 0.7, voltage_v: 24,
+  });
+  assert.deepEqual(headlineSpecs(valve).map((s) => `${s.label} ${s.value}`),
+    ["actuation double", "voltage 24 V", "port C6", "mass 0.079 kg"]);
+  // A pressure reads with its unit wherever it is listed.
+  assert.equal(formatValue("pressure_max_mpa", 0.7), "0.7 MPa");
+  assert.equal(labelOf("pressure_min_mpa"), "pressure min");
+});
+
+test("a linear unit leads with how far it runs and what it carries", () => {
+  const slider = line("actuator.electric", {
+    cable: "S3", lead_mm: 10, mass_kg: 1, size: 16, speed_max_mm_s: 800, speed_min_mm_s: 10, stroke_mm: 150,
+    work_load_kg: 14,
+  });
+  assert.deepEqual(headlineSpecs(slider).map((s) => `${s.label} ${s.value}`),
+    ["stroke 150 mm", "speed max 800 mm/s", "work load 14 kg", "mass 1 kg"]);
+  const guide = line("linear_motion.guide", {
+    blocks: 1, load_dynamic_n: 3330, load_static_n: 4290, mass_kg: 0.165, rail_length_mm: 200, travel_mm: 166,
+  });
+  assert.deepEqual(headlineSpecs(guide).map((s) => `${s.label} ${s.value}`),
+    ["rail length 200 mm", "travel 166 mm", "load dynamic 3330 N", "mass 0.165 kg"]);
+  const bracket = line("sensor.hardware", { axis_height_mm: 21.5, bracket_height_mm: 39, material: "SUS304", thickness_mm: 1.2 });
+  assert.deepEqual(headlineSpecs(bracket).map((s) => `${s.label} ${s.value}`),
+    ["material SUS304", "thickness 1.2 mm", "bracket height 39 mm", "axis height 21.5 mm"]);
+  // A speed in mm/s is not seconds.
+  assert.equal(formatValue("speed_min_mm_s", 10), "10 mm/s");
+});
+
 test("a conveyor's load reads through the alias the spec pack wrote, with its own label", () => {
   const conv = line("conveyor.belt", {
     height_mm: "550", length_mm: "3800", mass_kg: 44.5, payload_kg_per_m: "25", speed_mps: "0.15", width_mm: "400",

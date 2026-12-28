@@ -850,7 +850,8 @@ fn driven_body_name(
     let free = |name: &str| {
         !name.is_empty()
             && obstacles.iter().enumerate().all(|(i, o)| {
-                members.contains(&i) || !(o.name == name || o.name.starts_with(&format!("{name}/")))
+                members.contains(&i)
+                    || !(o.name == name || botrail_scene::name_under(&o.name, name))
             })
     };
     if free(&shared) {

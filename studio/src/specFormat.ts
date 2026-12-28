@@ -55,6 +55,16 @@ export const HEADLINE: [string, string[]][] = [
   ["structure.pedestal", ["load_kg", "height_mm", "mass_kg"]],
   ["structure.table", ["load_kg", "height_mm", "mass_kg"]],
   ["power_supply", ["output_v", "output_a"]],
+  // A made part is specified, not looked up: what it is cut from.
+  ["fabricated", ["material", "thickness_mm", "length_mm×width_mm", "mass_kg"]],
+  // An air cylinder leads with what it is ordered by, its valve and its
+  // speed controllers with what they fit.
+  ["actuator.cylinder", ["bore_mm", "stroke_mm", "rod_mm", "mass_kg"]],
+  ["pneumatic.valve", ["actuation", "voltage_v", "port", "mass_kg"]],
+  ["pneumatic.speed_controller", ["control", "port", "tube_mm", "mass_kg"]],
+  ["actuator.electric", ["stroke_mm", "speed_max_mm_s", "work_load_kg", "mass_kg"]],
+  ["linear_motion.guide", ["rail_length_mm", "travel_mm", "load_dynamic_n", "mass_kg"]],
+  ["sensor.hardware", ["material", "thickness_mm", "bracket_height_mm", "axis_height_mm"]],
 ];
 
 /** What any other line leads with, when it states them. */
@@ -67,6 +77,8 @@ const NOT_HEADLINE = new Set(["dof"]);
 const UNITS: [RegExp, string][] = [
   [/_kgm2$/, "kg·m²"],
   [/_kg$/, "kg"],
+  [/_mpa$/, "MPa"],
+  [/_mm_s$/, "mm/s"],
   [/_mm$/, "mm"],
   [/_mps$/, "m/s"],
   [/_ms$/, "ms"],

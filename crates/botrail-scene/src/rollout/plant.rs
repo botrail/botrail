@@ -1749,6 +1749,7 @@ mod tests {
                 stops: vec![("retracted".into(), 0.0), ("extended".into(), 0.05)],
                 coils,
                 encoder: true,
+                tray: None,
             },
         });
         let move_to = |stop: &str| Action::Device {

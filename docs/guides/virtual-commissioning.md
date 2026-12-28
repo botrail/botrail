@@ -638,7 +638,11 @@ bake, bit for bit.
 
 **Stoppers.** Parts on a belt stop against an obstacle flagged a *stopper*
 and queue behind one another in front of it, deterministically and from the
-front; a blade lowered out of their path lets them by.
+front; a blade lowered out of their path lets them by. The blade stops
+what runs into it wherever it stands — beside the frame too, under the
+overhang of a pallet wider than its belt — and what stands on a part that
+stops (a workpiece on its pallet) stops with it: it is carried by the
+pallet, not by the belt.
 
 ```python
 bt.parts.stopper(scene, "stop1", (1.0, 0, 0.5), blade=(0.02, 0.2, 0.04), raised=True)   # a single-solenoid cylinder under the belt

@@ -138,15 +138,21 @@ pub enum SceneError {
     UnknownFrame(String),
 }
 
+/// Whether `name` sits under `group` in the name tree: `guard/panels/back`
+/// is under `guard`; `guardrail`, and `guard` itself, are not. A group is a
+/// name prefix closed by a slash, and this is the one place that rule
+/// lives — the group pins, the units of a bill, a machine's mechanism and
+/// `min_clearance(to=)` all read it here.
+pub fn name_under(name: &str, group: &str) -> bool {
+    name.strip_prefix(group)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// Whether the obstacle `name` is one `to` names: an entry equal to it, or
 /// a group it sits in (`guard` for `guard/panels/back`, not `guardrail`).
 pub fn names_match(to: &[String], name: &str) -> bool {
-    to.iter().any(|entry| {
-        name == entry
-            || name
-                .strip_prefix(entry.as_str())
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
+    to.iter()
+        .any(|entry| name == entry || name_under(name, entry))
 }
 
 /// Rewrites `RobotDone` references inside a (possibly nested) condition.
@@ -3193,9 +3199,7 @@ impl Scene {
         }
         self.parts.iter().any(|entry| {
             entry.kind == part::PartTargetKind::Group
-                && name
-                    .strip_prefix(entry.target.as_str())
-                    .is_some_and(|rest| rest.starts_with('/'))
+                && name_under(name, &entry.target)
                 && entry
                     .part
                     .category

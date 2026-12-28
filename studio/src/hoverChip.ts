@@ -1,3 +1,4 @@
+import { inGroup } from "./partIdentity.ts";
 import type { PartTargetKind } from "./protocol";
 import type { Selection } from "./store";
 
@@ -36,10 +37,8 @@ export function hoverMatchesSelection(hover: HoverTarget, selection: Selection):
   switch (selection.type) {
     case "obstacle":
       return hover.kind === "obstacle" && hover.name === selection.name;
-    case "group": {
-      const bare = (s: string) => s.replace(/^\/+/, "");
-      return hover.kind === "obstacle" && bare(hover.name).startsWith(`${bare(selection.path)}/`);
-    }
+    case "group":
+      return hover.kind === "obstacle" && inGroup(hover.name, selection.path);
     case "tcp":
     case "robot":
       return hover.kind === "robot" && hover.name === selection.robot;

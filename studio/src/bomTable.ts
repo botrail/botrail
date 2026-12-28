@@ -69,7 +69,8 @@ export function attributeCell(line: BomLineMsg, key: string): string {
 
 /** What a click on a row selects: its first target, as the scene tree
  * would. A group is a tree path (leading slash); an I/O node that is
- * declared is the node, an arm's undeclared controller a derived line. */
+ * declared is the node, an arm's undeclared controller a derived line;
+ * an item — an article with no body in the scene — is a line, too. */
 export function selectionForTarget(target: BomTarget, declaredIoNodes: Set<string>): Selection {
   const bare = target.name.replace(/^\/+/, "");
   switch (target.kind) {
@@ -92,6 +93,8 @@ export function selectionForTarget(target: BomTarget, declaredIoNodes: Set<strin
       return { type: "line", kind: "tool", name: target.name };
     case "route":
       return { type: "line", kind: "route", name: target.name };
+    case "item":
+      return { type: "line", kind: "item", name: target.name };
   }
 }
 

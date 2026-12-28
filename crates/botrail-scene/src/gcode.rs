@@ -394,7 +394,7 @@ pub fn parse_gcode(text: &str, options: &GcodeOptions) -> Result<ParsedGcode, Gc
                         message: "T: tool selection is not supported".to_string(),
                     });
                 }
-                'X' | 'Y' | 'Z' => {
+                'X'..='Z' => {
                     let idx = (*letter as u8 - b'X') as usize;
                     let v = value * state.scale;
                     target[idx] = if state.absolute {
@@ -405,7 +405,7 @@ pub fn parse_gcode(text: &str, options: &GcodeOptions) -> Result<ParsedGcode, Gc
                     target_seen[idx] = true;
                     has_motion_words = true;
                 }
-                'I' | 'J' | 'K' => {
+                'I'..='K' => {
                     let idx = (*letter as u8 - b'I') as usize;
                     arc_center[idx] = Some(value * state.scale);
                     has_motion_words = true;

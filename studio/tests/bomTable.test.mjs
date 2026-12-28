@@ -55,6 +55,12 @@ test("a row selects what it stands for, the way the tree would", () => {
   assert.deepEqual(selectionForTarget(target("io_node", "UR"), declared), { type: "io_node", name: "UR" });
   assert.deepEqual(selectionForTarget(target("io_node", "arm/controller", true), declared), { type: "line", kind: "io_node", name: "arm/controller" });
   assert.deepEqual(selectionForTarget(target("tool", "arm/tool", true), declared), { type: "line", kind: "tool", name: "arm/tool" });
+  // An item has no body in the scene: selecting it is selecting its line.
+  const bolts = target("item", "guard/hardware/bolts");
+  assert.deepEqual(selectionForTarget(bolts, declared), { type: "line", kind: "item", name: "guard/hardware/bolts" });
+  const lot = line({ model: "CBM6-12", qty: 48, identified: true, targets: [bolts] });
+  assert.equal(rowSelected(lot, selectionForTarget(bolts, declared)), true);
+  assert.equal(rowSelected(lot, { type: "group", path: "/guard/hardware/bolts" }), false);
 });
 
 test("the selected row is the one whose target is selected", () => {

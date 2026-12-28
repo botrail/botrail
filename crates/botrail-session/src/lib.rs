@@ -1787,6 +1787,30 @@ pub fn set_part(
     Ok(kind)
 }
 
+/// Adds an item — an article with no body in the scene — to the bill, or
+/// replaces the part of the item of that name, and rebroadcasts.
+pub fn set_item(
+    host: &impl SessionHost,
+    name: &str,
+    parent: Option<&str>,
+    part: botrail_scene::part::Part,
+) -> Result<(), SceneError> {
+    host.with_scene(|scene| scene.set_item(name, parent, part))?;
+    emit_bom(host);
+    Ok(())
+}
+
+/// Records the generator behind the part on `target` (`None` forgets it).
+/// The bill does not show it, so nothing is rebroadcast.
+pub fn set_part_generator(
+    host: &impl SessionHost,
+    target: &str,
+    kind: Option<botrail_scene::part::PartTargetKind>,
+    generator: Option<botrail_scene::part::PartGenerator>,
+) -> Result<(), SceneError> {
+    host.with_scene(|scene| scene.set_part_generator(target, kind, generator))
+}
+
 /// Unpins the part on `target` and rebroadcasts.
 pub fn remove_part(host: &impl SessionHost, target: &str) -> Result<(), SceneError> {
     host.with_scene(|scene| scene.remove_part(target))?;

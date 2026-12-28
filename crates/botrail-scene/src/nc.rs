@@ -867,8 +867,8 @@ pub fn interpret(
                 'N' | 'O' | 'D' | 'E' => {}
                 'G' => gcodes.push(*value),
                 'M' => mcodes.push(*value),
-                'X' | 'Y' | 'Z' => xyz[(*letter as u8 - b'X') as usize] = Some(*value),
-                'I' | 'J' | 'K' => ijk[(*letter as u8 - b'I') as usize] = Some(*value),
+                'X'..='Z' => xyz[(*letter as u8 - b'X') as usize] = Some(*value),
+                'I'..='K' => ijk[(*letter as u8 - b'I') as usize] = Some(*value),
                 'R' => r_word = Some(*value),
                 'Q' => q_word = Some(*value),
                 'H' => h_word = Some(*value),

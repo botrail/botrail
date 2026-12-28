@@ -216,6 +216,7 @@ class _Placer:
     def __init__(self, prefix: str, position, yaw: float, shared: tuple, data: dict):
         self.prefix, self.shared, self.data = prefix, shared, data
         self.x, self.y = float(position[0]), float(position[1])
+        self.yaw = float(yaw)
         self.cos, self.sin = math.cos(yaw), math.sin(yaw)
         self.turn = [0.0, 0.0, math.sin(yaw / 2), math.cos(yaw / 2)]
         robots = data.get("robots", [])
@@ -293,8 +294,58 @@ class _Placer:
                                  for c in d.get("allowed_contacts", [])],
             "allowed_object_contacts": [self.an_object_contact(c) for c in d.get("allowed_object_contacts", [])],
             "io": {"nodes": [self.a_node(n) for n in io.get("nodes", [])]},
-            "parts": [{**p, "target": self.name(p["target"])} for p in d.get("parts", [])],
+            "parts": [self.a_part(p) for p in d.get("parts", [])],
         }
+
+    def a_part(self, p: dict) -> dict:
+        # An item names the resident or group it belongs to, which moves with it.
+        out = {**p, "target": self.name(p["target"])}
+        if p.get("parent") is not None:
+            out["parent"] = self.name(p["parent"])
+        if p.get("generator") is not None:
+            out["generator"] = {**p["generator"], "args": self.a_record(p["generator"]["name"], p["generator"]["args"])}
+        return out
+
+    def a_record(self, generator: str, args: dict) -> dict:
+        """A generator's record, moved with its cell: a record is the
+        generator's call in the cell's own world, so where it built —
+        `position`, `yaw` or `quaternion` — moves to the cell's place; a
+        bolted joint's (`bt.assembly.bolt_on`) names the parts it holds,
+        and those take the cell's name, as what a cylinder's rod carries
+        does."""
+        out = dict(args)
+        if generator == "bolt_on":
+            out["part"], out["onto"] = self.name(args["part"]), self.name(args["onto"])
+            out["through"] = self.names(args.get("through") or [])
+            if args.get("at") is not None:
+                position, quaternion = args["at"]
+                out["at"] = [self.point(position), _qmul(self.turn, quaternion)]
+            return out
+        if generator == "cylinder":
+            # Its axis is a direction in the cell's world, and what the rod
+            # carries is named there.
+            out["axis"] = self.vector(args.get("axis") or [0.0, 0.0, 1.0])
+            out["carries"] = self.names(args.get("carries") or [])
+            if args.get("lifts_at") is not None:
+                out["lifts_at"] = self.point(args["lifts_at"])
+            if args.get("lifts") is not None and abs(math.sin(self.yaw)) > 0.5:
+                # The tray is an upright box: a quarter turn swaps its sides.
+                sx, sy, sz = args["lifts"]
+                out["lifts"] = [sy, sx, sz]
+        if generator in ("actuator", "linear_guide"):
+            # A rail lies along a direction of the cell's world, on a seat
+            # that faces another; a table carries what is named there.
+            out["axis"] = self.vector(args.get("axis") or [1.0, 0.0, 0.0])
+            out["normal"] = self.vector(args.get("normal") or [0.0, 0.0, 1.0])
+            if generator == "actuator":
+                out["carries"] = self.names(args.get("carries") or [])
+        if args.get("position") is not None:
+            out["position"] = self.point(args["position"])
+            if "yaw" in args:
+                out["yaw"] = float(args["yaw"] or 0.0) + self.yaw
+            if "quaternion" in args and (args["quaternion"] is not None or self.yaw != 0.0):
+                out["quaternion"] = _qmul(self.turn, args["quaternion"] or [0.0, 0.0, 0.0, 1.0])
+        return out
 
     def a_robot(self, r: dict) -> dict:
         self.only(f"robot `{r['name']}`", r, ("name", "source", "base_pose", "joint_positions"))
@@ -359,6 +410,16 @@ class _Placer:
             kind["zone_pose"], kind["source"] = self.pose(kind["zone_pose"]), self.name(kind["source"])
         elif what == "linear_axis":
             kind["objects"], kind["axis"] = self.names(kind["objects"]), self.vector(kind["axis"])
+            if kind.get("tray") is not None:
+                # A lifter's tray is an upright box: it moves with the cell,
+                # and stays square to the world as long as the cell is.
+                if abs(math.sin(2.0 * self.yaw)) > 1e-9:
+                    self.refuse(f"device `{dev['name']}` has a tray, and the cell is turned off the square")
+                tray = dict(kind["tray"])
+                tray["pose"] = {**tray["pose"], "position": self.point(tray["pose"]["position"])}
+                if abs(math.sin(self.yaw)) > 0.5:
+                    tray["size"] = [tray["size"][1], tray["size"][0], tray["size"][2]]
+                kind["tray"] = tray
         else:
             self.refuse(f"device `{dev['name']}` is a {what}")
         return {**dev, "name": self.name(dev["name"]), "kind": kind}

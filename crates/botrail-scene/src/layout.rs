@@ -641,7 +641,7 @@ impl Scene {
                 .filter(|(target, kind, _)| match kind {
                     PartTargetKind::Obstacle => *target == o.name,
                     PartTargetKind::Group | PartTargetKind::IoNode => {
-                        o.name.starts_with(&format!("{target}/"))
+                        crate::name_under(&o.name, target)
                     }
                     _ => false,
                 })

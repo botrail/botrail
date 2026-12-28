@@ -5,7 +5,9 @@ pedestals, aluminium frame units cut from a maker's profile system
 (`frame_unit`, `FrameUnit`), racks, conveyor bodies, pallets, light curtains, stairs, a
 machining centre with its door and panel, a die casting machine with its
 platens, tie bars and axes (`die_casting_machine`), a screw presenter with its
-magazine, screws and compound solids, the shape library (`appearance`,
+magazine, the [air cylinders](../../guides/pneumatics.md) and
+[linear units](../../guides/linear-motion.md) a station is built from
+(`cylinder`, `stopper`, `actuator`, `linear_guide`), screws and compound solids, the shape library (`appearance`,
 `shaped_box`) and the props drawn from it (trays, stages, cartons, bins, roll cages,
 the racks a goods-to-person drive unit carries, stock on pallets, floor markings, a person, a gantry), catalog objects set down
 as they ship (`prop` — the scanned YCB objects) and [SimReady Central](simready.md)

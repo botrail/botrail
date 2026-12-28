@@ -163,6 +163,11 @@ export function StateChips({
       {!compact && <span className="badge muted">{line.category}</span>}
       {!line.identified && <span className="badge warn">unidentified</span>}
       {line.identified && target.derived && <span className="badge muted">derived</span>}
+      {target.kind === "item" && (
+        <span className="badge muted" title="an article of the bill with no body in the scene">
+          item
+        </span>
+      )}
       {state === "local" && <span className="badge muted">local package</span>}
       {state === "unpinned" && <span className="badge muted">unpinned</span>}
       {info?.level && (

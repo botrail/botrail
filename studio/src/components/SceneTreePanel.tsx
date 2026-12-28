@@ -1,6 +1,7 @@
 import { Fragment, useMemo, useState } from "react";
 
 import {
+  itemNames,
   lookup,
   partLabel,
   partTitle,
@@ -437,11 +438,18 @@ interface TreeNode {
   children: Map<string, TreeNode>;
   obstacle?: ObstacleMsg;
   frame?: FrameMsg;
+  /** An item of the bill named here — an article with no body in the
+   * scene (`guard/hardware/bolts`), listed where its name puts it. */
+  item?: string;
+  /** Whether anything under this node (or the node itself) is in the
+   * scene — an obstacle or a frame. A branch of nothing but items has
+   * nothing to move as one. */
+  bodied: boolean;
 }
 
-function buildTree(obstacles: ObstacleMsg[], frames: FrameMsg[]): TreeNode {
-  const root: TreeNode = { label: "", path: "", children: new Map() };
-  const insert = (name: string) => {
+function buildTree(obstacles: ObstacleMsg[], frames: FrameMsg[], items: string[]): TreeNode {
+  const root: TreeNode = { label: "", path: "", children: new Map(), bodied: false };
+  const insert = (name: string, bodied: boolean) => {
     let node = root;
     for (const part of name.split("/").filter(Boolean)) {
       let child = node.children.get(part);
@@ -450,15 +458,18 @@ function buildTree(obstacles: ObstacleMsg[], frames: FrameMsg[]): TreeNode {
           label: part,
           path: `${node.path}/${part}`,
           children: new Map(),
+          bodied: false,
         };
         node.children.set(part, child);
       }
       node = child;
+      node.bodied ||= bodied;
     }
     return node;
   };
-  for (const o of obstacles) insert(o.name).obstacle = o;
-  for (const f of frames) insert(f.name).frame = f;
+  for (const o of obstacles) insert(o.name, true).obstacle = o;
+  for (const f of frames) insert(f.name, true).frame = f;
+  for (const name of items) insert(name, false).item = name;
   return root;
 }
 
@@ -471,7 +482,8 @@ function Tree({
   frames: FrameMsg[];
   partIndex: BomIndex;
 }) {
-  const root = useMemo(() => buildTree(obstacles, frames), [obstacles, frames]);
+  const items = useMemo(() => itemNames(partIndex), [partIndex]);
+  const root = useMemo(() => buildTree(obstacles, frames, items), [obstacles, frames, items]);
   // Colliding obstacles read red straight in the tree — the tree is the
   // one obstacle list, so this is where the eye goes.
   const collisions = useStudioStore((s) => s.collisions);
@@ -501,6 +513,7 @@ function TreeRow({
   const selectedRobot = useStudioStore((s) => s.selectedRobot);
   const selectObstacle = useStudioStore((s) => s.selectObstacle);
   const selectGroup = useStudioStore((s) => s.selectGroup);
+  const selectLine = useStudioStore((s) => s.selectLine);
   const hiddenObstacles = useStudioStore((s) => s.hiddenObstacles);
   const toggleObstacleHidden = useStudioStore((s) => s.toggleObstacleHidden);
 
@@ -509,16 +522,25 @@ function TreeRow({
   // A node with children is a subtree from the imported stage — a machine,
   // not a part of one. Selecting it moves everything under it as one body,
   // which is what "the pedestal" means when the pedestal is three plates.
-  const isGroup = kids.length > 0;
+  // A branch of nothing but items is no body to move: it only folds.
+  const isGroup = kids.length > 0 && node.bodied;
+  // An item is a line of the bill with nothing in the scene behind it.
+  const item = !isGroup && !o ? node.item : undefined;
   const selected = isGroup
     ? selection.type === "group" && selection.path === node.path
-    : o && selection.type === "obstacle" && selection.name === o.name;
+    : o
+      ? selection.type === "obstacle" && selection.name === o.name
+      : item !== undefined &&
+        selection.type === "line" &&
+        selection.kind === "item" &&
+        selection.name === item;
   const hidden = o ? hiddenObstacles.has(o.name) : false;
   // The line pinned to this prim, or to the group it heads (`<path>/…`);
   // a prim inside a pinned group wears nothing — the group row does.
   const part =
     (isGroup ? lookup(partIndex, "group", node.path) : undefined) ??
-    (o ? lookup(partIndex, "obstacle", o.name) : undefined);
+    (o ? lookup(partIndex, "obstacle", o.name) : undefined) ??
+    (item !== undefined ? lookup(partIndex, "item", item) : undefined);
 
   return (
     <div>
@@ -535,12 +557,21 @@ function TreeRow({
         )}
         <span
           className={`tree-label${o && colliding.has(o.name) ? " bad" : ""}`}
-          onClick={() =>
-            isGroup ? selectGroup(node.path) : o && selectObstacle(o.name)
+          onClick={() => {
+            if (isGroup) selectGroup(node.path);
+            else if (o) selectObstacle(o.name);
+            else if (item !== undefined) selectLine("item", item);
+            else if (kids.length > 0) setOpen(!open);
+          }}
+          title={
+            isGroup
+              ? `${node.path} — move as one`
+              : item !== undefined
+                ? `${item} — a line of the bill, nothing to move`
+                : node.path
           }
-          title={isGroup ? `${node.path} — move as one` : node.path}
         >
-          {node.label}
+          {item !== undefined ? `\u{1F529} ${node.label}` : node.label}
         </span>
         <PartBadge hit={part} />
         {o && (

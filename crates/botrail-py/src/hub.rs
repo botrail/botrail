@@ -1053,6 +1053,19 @@ impl SceneHub {
         self.with_scene(|scene| scene.obstacle_bounds(name))
     }
 
+    /// The size of a box obstacle in its own frame; the inner `None` is
+    /// an obstacle of another shape, the outer one a name that is not an
+    /// obstacle.
+    pub fn obstacle_box(&self, name: &str) -> Option<Option<[f64; 3]>> {
+        self.with_scene(|scene| {
+            let o = scene.obstacles().iter().find(|o| o.name == name)?;
+            Some(match &o.geometry {
+                botrail_model::Geometry::Box { size } => Some([size.x, size.y, size.z]),
+                _ => None,
+            })
+        })
+    }
+
     /// Renames a robot instance; the new name is uniquified against the
     /// others. Returns the name it actually got.
     pub fn rename_robot(&self, robot: usize, name: &str) -> String {
@@ -1650,6 +1663,24 @@ impl SceneHub {
         botrail_session::set_part(self, target, kind, part)
     }
 
+    pub fn set_item(
+        &self,
+        name: &str,
+        parent: Option<&str>,
+        part: botrail_scene::part::Part,
+    ) -> Result<(), SceneError> {
+        botrail_session::set_item(self, name, parent, part)
+    }
+
+    pub fn set_part_generator(
+        &self,
+        target: &str,
+        kind: Option<botrail_scene::part::PartTargetKind>,
+        generator: Option<botrail_scene::part::PartGenerator>,
+    ) -> Result<(), SceneError> {
+        botrail_session::set_part_generator(self, target, kind, generator)
+    }
+
     pub fn remove_part(&self, target: &str) -> Result<(), SceneError> {
         botrail_session::remove_part(self, target)
     }
@@ -1664,6 +1695,10 @@ impl SceneHub {
 
     pub fn bom(&self) -> botrail_scene::part::Bom {
         self.with_scene(|scene| scene.bom())
+    }
+
+    pub fn bom_by_unit(&self, depth: usize) -> botrail_scene::part::Bom {
+        self.with_scene(|scene| scene.bom_by_unit(depth))
     }
 
     pub fn auto_assign_io(

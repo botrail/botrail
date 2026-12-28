@@ -125,6 +125,7 @@ nav:
       - Robots: guides/robots.md
       - Scene and obstacles: guides/scene-and-obstacles.md
       - USD import: guides/usd-import.md
+      - STEP import: guides/step-import.md
       - Collision checking: guides/collision.md
       - Motion planning: guides/motion-planning.md
       - Sequences: guides/sequences.md
@@ -154,6 +155,8 @@ nav:
       - NC machining: guides/nc-machining.md
       - Die casting: guides/die-casting.md
       - Assembly and fastening: guides/assembly.md
+      - Air cylinders (the set and its rating): guides/pneumatics.md
+      - Linear units (lift, slide, guide, sense): guides/linear-motion.md
       - Export: guides/export.md
       - Projects: guides/projects.md
       - The studio: guides/studio.md
@@ -170,12 +173,14 @@ nav:
       - Timeline: reference/api/timeline.md
       - Sequences (bt.seq): reference/api/seq.md
       - Standard parts (bt.parts): reference/api/parts.md
+      - CAD import (bt.cad): reference/api/cad.md
       - Cloth (bt.cloth): reference/api/cloth.md
       - Machine tending (bt.tending): reference/api/tending.md
       - NC part programs (bt.nc): reference/api/nc.md
       - Die casting (bt.casting): reference/api/casting.md
       - Lines of cells (bt.line): reference/api/line.md
       - Assembly and fastening (bt.assembly): reference/api/assembly.md
+      - Pneumatics (bt.pneumatics): reference/api/pneumatics.md
       - Multi-purpose hands (bt.tools): reference/api/tools.md
       - Requirements and the check (bt.select): reference/api/select.md
       - Equipment connections (bt.connections): reference/api/connections.md

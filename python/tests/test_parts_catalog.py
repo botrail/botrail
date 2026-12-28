@@ -2948,9 +2948,9 @@ def test_a_black_frame_takes_the_black_article_and_the_feet_the_pack_sells(profi
 
 def test_frame_hardware_is_decoration_and_the_bill_does_not_care(profiles: Path, tmp_path: Path) -> None:
     """Brackets, caps and feet are drawn in full detail and never collided;
-    bolts and nuts are not drawn at all but still counted — on one hidden
-    resident each, since a BOM line has to stand for something. Either way
-    the members are all a robot can hit and the bill is the same."""
+    bolts and nuts are not drawn at all but still counted — as items of the
+    unit, lines with no body in the scene. Either way the members are all a
+    robot can hit and the bill is the same."""
     def build(mode: str):
         scene = scene_()
         bt.parts.frame_unit(scene, "stand", (1.2, 0.8, 0.75), catalog=profiles, detail=mode)
@@ -2965,8 +2965,11 @@ def test_frame_hardware_is_decoration_and_the_bill_does_not_care(profiles: Path,
         assert all(scene.obstacle_enabled(n) for n in members)
         assert not any(scene.obstacle_enabled(n) for n in scene.obstacle_names if "/hardware/" in n)
         assert all(plain.obstacle_bounds(n) == full.obstacle_bounds(n) for n in members)
-        for lot in ("stand/hardware/bolts/lot", "stand/hardware/nuts/lot"):
-            assert not scene.obstacle_visible(lot)
+        # Nothing stands in the scene for the bolts and the nuts.
+        assert not any(n.startswith(("stand/hardware/bolts", "stand/hardware/nuts")) for n in scene.obstacle_names)
+        for lot in ("stand/hardware/bolts", "stand/hardware/nuts"):
+            assert (scene.part(lot)["kind"], scene.part(lot)["parent"], scene.part(lot)["qty"]) == ("item", "stand", 48)
+        assert scene.part("stand/hardware/brackets")["kind"] == "group"
     assert not any(plain.obstacle_visible(n) for n in plain.obstacle_names if "/hardware/" in n)
     drawn = [n for n in full.obstacle_names if "/hardware/" in n and full.obstacle_visible(n)]
     assert len(drawn) == 24 + 4 + 4  # brackets, caps, feet
@@ -3019,6 +3022,122 @@ def test_a_free_form_frame_counts_what_you_join(profiles: Path) -> None:
         unit.member("brace", (0.0, 0.0, 0.0), (0.5, 0.0, 0.5))
     with pytest.raises(ValueError, match="no profile '4040'"):
         unit.member("fat", (0.0, 0.0, 0.0), (0.0, 0.0, 0.5), section="4040")
+
+
+def test_the_items_of_a_frame_leave_with_it(profiles: Path) -> None:
+    scene = scene_()
+    built = bt.parts.frame_unit(scene, "stand", (0.62, 0.48, 0.57), catalog=profiles, feet=False)
+    targets = [(row["kind"], row["name"]) for row in rows(scene)["stand/hardware/bolts"]["targets"]]
+    assert targets == [("item", "stand/hardware/bolts")]
+    built.remove(scene)
+    assert scene.obstacle_names == [] and scene.parts() == []
+    # By name, too — a unit that came back from a project has no `Built`.
+    bt.parts.frame_unit(scene, "stand", (0.62, 0.48, 0.57), catalog=profiles, feet=False)
+    scene.add_box("standby", size=(0.1, 0.1, 0.1), position=(2.0, 0.0, 0.05))
+    bt.parts.remove(scene, "stand")
+    assert scene.obstacle_names == ["standby"] and scene.parts() == [] and "stand/top" not in scene.frames
+
+
+def test_a_frame_unit_is_rebuilt_from_its_record(profiles: Path, tmp_path: Path) -> None:
+    """The template's call is on the unit's part, and it is still there
+    after a project file: a cell opened again knows its stand is a
+    `frame_unit` of this size, and builds it at another."""
+    def stand(size, scene=None):
+        scene = scene or scene_()
+        bt.parts.frame_unit(scene, "stand", size, (1.0, 0.5), catalog=profiles, feet=False, finish="black")
+        return scene
+
+    scene = stand((0.62, 0.48, 0.57))
+    record = scene.part("stand")["generator"]
+    assert record["name"] == "frame_unit"
+    args = record["args"]
+    assert (args["size"], args["position"], args["template"]) == ([0.62, 0.48, 0.57], [1.0, 0.5], "table")
+    assert (args["finish"], args["feet"], args["catalog"]) == ("black", False, str(profiles))
+    # How it was made is no column of the bill.
+    assert "frame_unit" not in scene.bom().to_csv() and "generator" not in scene.bom().to_csv()
+
+    path = tmp_path / "cell.botrail"
+    scene.save_project(path)
+    reloaded = bt.Scene.load_project(path)
+    assert reloaded.part("stand")["generator"] == record
+    # The generated script lists the boxes, and says how they were made.
+    code = reloaded.generate_python()
+    assert 'generator=("frame_unit", json.loads(' in code
+    namespace: dict = {}
+    exec(code.replace("bt.studio(scene)", ""), namespace)  # noqa: S102 — our own generated code
+    assert namespace["scene"].parts() == scene.parts()
+
+    built = bt.parts.rebuild(reloaded, "stand", size=(0.8, 0.48, 0.57))
+    wider = stand((0.8, 0.48, 0.57))
+    assert rows(reloaded) == rows(wider) and reloaded.parts() == wider.parts()
+    assert sorted(reloaded.obstacle_names) == sorted(wider.obstacle_names) == sorted(built.obstacles)
+    cuts = {row["model"] for name, row in rows(reloaded).items() if name.startswith("stand/profiles/")}
+    assert "HFSB6-3030-800" in cuts and "HFSB6-3030-620" not in cuts
+    assert reloaded.frame("stand/top")[0] == pytest.approx([1.0, 0.5, 0.57])
+    # A change the pack refuses leaves the unit as it was recorded.
+    with pytest.raises(ValueError):
+        bt.parts.rebuild(reloaded, "stand", size=(0.8003, 0.48, 0.57))
+    assert rows(reloaded) == rows(wider) and sorted(reloaded.obstacle_names) == sorted(wider.obstacle_names)
+    # Only what a generator recorded can be rebuilt.
+    reloaded.add_box("crate", size=(0.1, 0.1, 0.1), position=(2.0, 2.0, 0.05))
+    reloaded.set_part("crate", model="X-1")
+    with pytest.raises(ValueError, match="no generator record"):
+        bt.parts.rebuild(reloaded, "crate")
+    reloaded.set_part("crate", model="X-1", generator=("lathe", {}))
+    with pytest.raises(ValueError, match="does not rebuild"):
+        bt.parts.rebuild(reloaded, "crate")
+
+
+def test_a_frame_in_a_line_is_rebuilt_where_its_cell_stands(profiles: Path) -> None:
+    """A record is the generator's call in the cell's own world; a line
+    moves it with the cell, so a unit made again there stands where it
+    stood — the template and the free-form frame alike."""
+    cell = scene_()
+    bt.parts.frame_unit(cell, "stand", (0.62, 0.48, 0.57), (1.0, 0.5), catalog=profiles, feet=False)
+    unit = bt.parts.FrameUnit(cell, "rig", catalog=profiles, position=(2.0, 0.0), yaw=0.3)
+    unit.joint(unit.member("leg", (0.0, 0.0, 0.0), (0.0, 0.0, 0.72)),
+               unit.member("beam", (0.0, 0.0, 0.72), (1.14, 0.0, 0.72)))
+    unit.build()
+    line = bt.line.assemble([bt.line.Placed("b", cell, (5.0, 2.0), yaw=math.pi / 2)])
+    args = line.part("b/stand")["generator"]["args"]
+    assert args["position"] == pytest.approx([5.0 - 0.5, 2.0 + 1.0]) and args["yaw"] == pytest.approx(math.pi / 2)
+    assert line.part("b/rig")["generator"]["args"]["yaw"] == pytest.approx(0.3 + math.pi / 2)
+    before = {name: line.obstacle_pose(name) for name in line.obstacle_names}
+    bt.parts.rebuild(line, "b/stand")
+    bt.parts.rebuild(line, "b/rig")
+    after = {name: line.obstacle_pose(name) for name in line.obstacle_names}
+    assert sorted(after) == sorted(before) and len(before) > 8
+    for name, (position, quaternion) in before.items():
+        assert after[name][0] == pytest.approx(position, abs=1e-9), name
+        assert abs(sum(a * b for a, b in zip(after[name][1], quaternion))) == pytest.approx(1.0, abs=1e-9), name
+
+
+def test_a_free_form_frame_records_what_was_placed(profiles: Path, tmp_path: Path) -> None:
+    def rig(position):
+        scene = scene_()
+        unit = bt.parts.FrameUnit(scene, "rig", catalog=profiles, position=position, finish="black")
+        leg = unit.member("leg", (0.0, 0.0, 0.0), (0.0, 0.0, 0.72))
+        beam = unit.member("beam", (0.0, 0.0, 0.72), (1.14, 0.0, 0.72))
+        unit.joint(leg, beam)
+        unit.cap(beam, "to")
+        unit.frame("tip", (1.14, 0.0, 0.72))
+        unit.build()
+        return scene
+
+    scene = rig((0.0, 0.0))
+    record = scene.part("rig")["generator"]
+    assert record["name"] == "FrameUnit"
+    assert [m[0] for m in record["args"]["members"]] == ["leg", "beam"]
+    assert record["args"]["joints"] == [["leg", "beam"]] and record["args"]["params"]["finish"] == "black"
+    path = tmp_path / "rig.botrail"
+    scene.save_project(path)
+    reloaded = bt.Scene.load_project(path)
+    bt.parts.rebuild(reloaded, "rig", position=(0.5, 0.25))
+    moved = rig((0.5, 0.25))
+    assert rows(reloaded) == rows(moved) and reloaded.parts() == moved.parts()
+    assert reloaded.frame("rig/tip")[0] == pytest.approx([1.64, 0.25, 0.72])
+    for name in moved.obstacle_names:
+        assert reloaded.obstacle_bounds(name) == pytest.approx(moved.obstacle_bounds(name))
 
 
 def test_a_hand_written_frame_unit_is_one_line() -> None:

@@ -32,22 +32,25 @@ bt.parts.photoelectric(scene, "eye", frm=(0.0, 1.0, 0.75), to=(0.0, 1.4, 0.75),
 | [`fence`][botrail.parts.fence] | panels under `<name>/panels/`, posts under `<name>/posts/`, the door as `<name>/door` — hung on a [hinge](scene-and-obstacles.md#doors-and-drawers) of the same name, so it swings | — | — | `<name>` (`structure.fence`, qty = panels), `<name>/posts` (`structure.fence.post`, qty = posts), the door (`structure.door`) |
 | [`table`][botrail.parts.table] | `<name>/top`, four legs | `<name>/top` (centre of the top face) | — | `<name>` (`structure.table`), and with a catalog `<name>/top` (the board, where the maker sells it as its own article) |
 | [`pedestal`][botrail.parts.pedestal] | `<name>/base`, `<name>/column`, `<name>/top` | `<name>/mount` (the robot's base pose) | — | `<name>` (`structure.pedestal`) |
-| [`frame_unit`][botrail.parts.frame_unit] | the profiles under `<name>/profiles/<section>/l<length>/` (they collide), the brackets, caps and feet under `<name>/hardware/` (decoration, drawn in full detail; caps sold per section under `<name>/hardware/caps/<section>/`), a board `<name>/top` when one is asked for; an enclosure's panels under `<name>/panels/<material>-<w>x<h>/` and its door leaf `<name>/door` (they collide) | `<name>/top` (centre of the top face), `<name>/door` (the leaf's centre) | — | `<name>` (`structure.frame`: the template and size), one line per profile length (`structure.frame.profile`, qty = members of that length), one per hardware article (`structure.frame.hardware`: brackets counted from the joints, bolts and nuts from the brackets, caps per section, feet), one per panel size (`structure.frame.panel`) and the door (`structure.door`) |
+| [`frame_unit`][botrail.parts.frame_unit] | the profiles under `<name>/profiles/<section>/l<length>/` (they collide; `l800-frm` where an end is tapped), the brackets, caps and feet under `<name>/hardware/` (decoration, drawn in full detail; a pack that sells bracket sets keeps a group per article — `brackets/set`, `set_wide`, `set_tapped`; caps sold per section under `<name>/hardware/caps/<section>/`, feet per section under `feet/<section>/`), a board `<name>/top` when one is asked for; an enclosure's panels under `<name>/panels/<material>-<w>x<h>/` and its door leaf `<name>/door` (they collide) | `<name>/top` (centre of the top face), `<name>/door` (the leaf's centre) | — | `<name>` (`structure.frame`: the template and size), one line per profile length and end machining (`structure.frame.profile`, qty = members of that cut), one per hardware article (`structure.frame.hardware`: brackets counted from the joints — as sets, or with their bolts and nuts on lines of their own — caps per section, feet, panel screws), one per panel size (`structure.frame.panel`: the maker's article where the pack sells the sheet with its holes) and the door (`structure.door`) |
 | [`conveyor`][botrail.parts.conveyor] | `<name>/belt`, side rails, legs | `<name>/infeed`, `<name>/outfeed` | the conveyor device `<name>`, its zone on the belt | the *device* (`conveyor`) — the body is its geometry, not a second product |
 | [`rack`][botrail.parts.rack] | four uprights under `<name>/uprights/`, a board per level under `<name>/shelves/` | `<name>/level0` … upwards (the centre of each deck) | — | `<name>` (`structure.rack`), and with a catalog `<name>/shelves` (`structure.rack.shelf`, qty = levels) |
 | [`cabinet`][botrail.parts.cabinet] | `<name>/body`, its plinth as `<name>/base`, the mounting plate standing inside as `<name>/plate` | `<name>/front` (centre of the door face at floor level — where an operator stands) | — | `<name>` (`structure.cabinet`), and with a catalog `<name>/base` and `<name>/plate` (`structure.cabinet.base` / `.plate` — the plinth and the plate are articles of their own) |
 | [`controller`][botrail.parts.controller] | the box `<name>/body` | `<name>/front` (centre of the door face at the box's level — where somebody stands to service it) | the `robot_controller` I/O node `<name>` driving `robots=`, its `place` the box (a node the cell wired first is adopted, wiring kept) | the *node* (`robot_controller`, carrying `mount` and the robot cable length `cable_m`) — one line for the box, the node and the [controller every arm needs](parts-and-bom.md#the-bill-of-materials); with a catalog the enclosure variant's part number, mass and the maker's service clearance |
 | [`pallet`][botrail.parts.pallet] | bottom boards along the length, blocks, stringers, deck boards (the EPAL 1 layout: a fork or a pallet truck enters the short side) | `<name>/top` | — | `<name>` (`pallet`, `EPAL 1` by default) |
 | [`light_curtain`][botrail.parts.light_curtain] | two columns, `<name>/column_a|b` | — | the beam sensor `<name>`, spanning the gap between the lens faces (trips on anything in the field) | the *sensor* (`sensor.light_curtain`) — with a catalog the emitter/receiver pair's model number, and the range of the resolution chosen |
-| [`photoelectric`][botrail.parts.photoelectric] | the sensor body `<name>/body` behind its lens; a through-beam pair adds `<name>/receiver`, a retroreflective one `<name>/reflector` | — | the beam sensor `<name>` (trips on `watch`, and on the robot if asked) | the *sensor* (`sensor.photoelectric`), and with a catalog the reflector where the maker sells it separately |
-| [`proximity`][botrail.parts.proximity] | the threaded barrel `<name>/body` behind the sensing face | — | the beam sensor `<name>`, as long as the switch's sensing range (a few millimetres) | the *sensor* (`sensor.proximity`) — with a catalog the model of the size, shield and output chosen, and its range |
+| [`photoelectric`][botrail.parts.photoelectric] | the sensor body `<name>/body` behind its lens; a through-beam pair adds `<name>/receiver`, a retroreflective one `<name>/reflector`; with `bracket=` the angle it stands on, `<name>/bracket` (and `<name>/receiver_bracket`) | — | the beam sensor `<name>` (trips on `watch`, and on the robot if asked) | the *sensor* (`sensor.photoelectric`), and with a catalog the reflector where the maker sells it separately; the bracket (`sensor.hardware`) as a line of its own |
+| [`proximity`][botrail.parts.proximity] | the threaded barrel `<name>/body` behind the sensing face; with `bracket=` the plate it passes through, `<name>/bracket` | — | the beam sensor `<name>`, as long as the switch's sensing range (a few millimetres) | the *sensor* (`sensor.proximity`) — with a catalog the model of the size, shield and output chosen, and its range |
 | [`duct`][botrail.parts.duct] | a box per straight run of the centerline under `<name>/run{i}` (runs overlap at the corners); with `catalog=` (a `cable.duct` pack) the pack's inner section sets the size | — | the routing support `<name>` — a [route](routing.md) passes it with `via=[name]`: its centerline at mid height inside, the inner section less the wall | `<name>` (`cable.duct`, carrying `length_m`, the section and the pack's identity) |
 | [`power_supply`][botrail.parts.power_supply] | the box `<name>/body` on its rail | — | — | `<name>` (`power_supply`, carrying `output_v` / `output_a` — what the `current_a` of the parts at its voltage is checked against) |
 | [`remote_io`][botrail.parts.remote_io] | the coupler `<name>/coupler`, a box per terminal unit `<name>/di{i}` / `<name>/do{i}` | — | the I/O node `<name>` (`remote_io`, a channel per point, hung off `uplink=`) | the coupler (`io.remote`, with `di` / `do` counts), and every unit as a line of its own |
 | [`wall`][botrail.parts.wall] | a pier per solid stretch under `<name>/e{edge}_{i}`, the wall over each opening under `<name>/head/`, a column at each shared corner | `<name>/opening{edge}_{i}` (on the floor at each doorway, facing along the wall) | — | `<name>` (`structure.wall`, carrying the run's length, height and thickness) |
 | [`machine_tool`][botrail.parts.machine_tool] | the enclosure under `<name>/shell/`, `<name>/bed`, `<name>/column`, `<name>/saddle`, `<name>/table`, `<name>/head`, the door leaves under `<name>/side_door/` and `<name>/front_door/`, the panel's plate | `<name>/table`, `<name>/entry`, `<name>/door/side/handle`, the panel's | the side door as a linear axis `<name>/side_door` (servo / air) with the stops `closed` / `open` as lanes, a zone per button | `<name>` (`machine_tool.vmc`), `<name>/side_door` (`machine_tool.door`, drive and stroke), the panel and its buttons — with a catalog the pack's envelope, options, door times and interface |
-| [`cylinder`][botrail.parts.cylinder] | the barrel `<name>/barrel`, the rod `<name>/rod` and, with `pad=`, the plate on its tip `<name>/pad` (the rod and the pad ride the axis) | — | the linear axis `<name>` with the stops `retracted` / `extended` (each a limit-switch lane `<name>/<stop>`) and the valve's coils `<name>/extend` (+ `<name>/retract` for a double solenoid) — `move_to(name, "extended")` drives it, `device_done` waits on the switch; with `encoder=True` the word lane `<name>.encoder` | the barrel (`actuator.cylinder`: bore, stroke, solenoid) |
-| [`stopper`][botrail.parts.stopper] | a vertical `cylinder` under the belt whose `<name>/pad` is the blade, flagged a *stopper*: conveyed parts stop against it and queue (`scene.set_obstacle_stopper`) | — | the cylinder's axis and coil (single solenoid: `<name>/extend` raises it, dropped it falls) and switches | the barrel (`actuator.stopper`) |
+| [`cylinder`][botrail.parts.cylinder] | the barrel `<name>/barrel`, the rod `<name>/rod` and, with `pad=`, the plate on its tip `<name>/pad` (the rod and the pad ride the axis, and so does what it `carries=`); a guided series is a block with its guide rods `<name>/guide_a|b` and its own plate `<name>/plate`; `datum="plate"` sets it by its working face, and `lifts=` makes a cylinder that points up [carry what its plate meets](linear-motion.md#a-lifter-the-plate-takes-up-what-it-meets) | — | the linear axis `<name>` with the stops `retracted` / `extended` (each a limit-switch lane `<name>/<stop>`; `stops=("closed", "open")` names them for the machine) and the valve's coils `<name>/extend` (+ `<name>/retract` for a double solenoid) — `move_to(name, "extended")` drives it, `device_done` waits on the switch; with `encoder=True` the word lane `<name>.encoder` | the device `<name>` (`actuator.cylinder`: bore, stroke, solenoid) — one article, one line; the barrel and the rod are its body. With a catalog [the set](pneumatics.md): the model number of the bore, stroke and mounting chosen, and under it the auto switches, their brackets, the speed controllers and the valve as lines with no body |
+| [`item`][botrail.parts.item] | nothing — an article with no body in the scene | — | — | `<name>` (an [item](parts-and-bom.md#items-what-is-bought-but-has-no-body)); with a catalog (an `item` pack — a speed controller, a valve) the model number of the axes chosen, its mass and its datasheet figures |
+| [`stopper`][botrail.parts.stopper] | a vertical `cylinder` whose `<name>/pad` is the blade — under the belt, or beside it under a pallet's overhang — flagged a *stopper*: conveyed parts stop against it and queue (`scene.set_obstacle_stopper`), with what stands on them | — | the cylinder's axis and coil (single solenoid: `<name>/extend` raises it, dropped it falls) and switches | the device `<name>` (`actuator.stopper`) |
+| [`actuator`][botrail.parts.actuator] | a single-axis electric slider: `<name>/body`, `<name>/motor` behind the origin, `<name>/table` (the table rides the axis, and so does what it `carries=`); it lies along `axis` on a seat that faces `normal` | — | the linear axis `<name>` with a stop per named position (`positions={"load": 0.0, "inspect": 0.12}`, each an in-position lane `<name>/<position>`), a position word and, with `encoder` (the default), `<name>.encoder` | the device `<name>` (`actuator.electric`) — with a catalog the stroke the size is made in, the speed the lead runs at over it, the load it carries lying or standing, and the maker's whole order as one model number |
+| [`linear_guide`][botrail.parts.linear_guide] | the rail `<name>/rail` along `axis`, standing off its seat along `normal`, and the blocks `<name>/block_1` … (hand them to the axis that moves the table: `carries=`) | — | — (a guide carries; [`check_guides`][botrail.assembly.check_guides] holds the axis that moves its blocks against the rail) | the group `<name>` (`linear_motion.guide`): one set — with a catalog the size's sections, the model number by rail length and block count, the load ratings, the mass and the `travel_mm` |
 | [`tower_lamp`][botrail.parts.tower_lamp] | `<name>/base`, `<name>/pole`, a lens per tier `<name>/<colour>` (`tiers={"red": "fault", "green": "running"}`, each lit while its signal is on), `<name>/cap` | — | a lamp per tier (`scene.add_lamp`) | the base (`hmi.tower_lamp`: tiers and colours) |
 | [`operator_panel`][botrail.parts.operator_panel] | `<name>/plate`, a cap per button, a lens per lamp (`lamps={"fault": "red"}`, lit while its signal is on) | `<name>`, `<name>/<button>`, `<name>/<button>/press` (+Z into the panel) | a zone sensor `<name>/<button>` inside each cap, as deep as the stroke | `<name>` (`hmi.panel`), each button (`hmi.button`, head, travel, force), each lamp (`hmi.lamp`) — with a catalog the box by its positions, the buttons and the E-stop by article |
 | [`vise`][botrail.parts.vise] | `<name>/body`, `<name>/jaw_fixed`, `<name>/jaw_moving` | `<name>/jaw` (the jaw floor between the jaws) | — | `<name>` (`fixture.vise`, jaw width and opening) — with a catalog the jaw width matched against the ones sold, the maximum opening from the pack |
@@ -185,8 +188,12 @@ sit on the legs, every other rail is butt-jointed between them two sections
 short, the legs are a section shorter than the height, and every 3-member
 corner is three bracketed joints. For a 620 x 480 x 570 frame on a 30 mm
 section that is exactly MISUMI's published set for
-`HAUBA6-3030-W620-D480-H570` — 620 x2, 560 x2, 420 x4, 540 x4, 24 brackets,
-48 bolts, 48 nuts, 4 caps.
+`HAUBA6-3030-W620-D480-H570` — 620 x2, 560 x2, 420 x4, 540 x4, 24 brackets
+and 4 caps. How the brackets are counted is the pack's: MISUMI's design
+tool lists a bracket with its two bolts and two nuts as one set
+(`HBLFSN6-SET`), which is the default — one line of 24 here;
+`hardware="loose"` lists what the standard unit ships — the plain
+bracket, 48 bolts and 48 nuts.
 
 ```python
 stand = bt.parts.frame_unit(scene, "stand", (1.2, 0.8, 0.75), (1.0, 0.0),
@@ -211,9 +218,8 @@ section (`<name>/hardware/caps/3060`), a pack with one `cap` gets one line.
 
 The second template is the machine guard that stands on such a base:
 `template="enclosure"` is the same box of twelve members with its lower
-ring flush with the bottom (no feet unless asked), clad with sheets set into
-the slots around every bay — 6 mm into each slot, on the members' centre
-line — on the faces `panels` names (`front` −y, `back`, `left`, `right`,
+ring flush with the bottom (no feet unless asked), clad with a sheet over
+every bay on the faces `panels` names (`front` −y, `back`, `left`, `right`,
 `top`; default all five). `openings` cuts one opening in a face, given in
 the unit's own coordinates along the face's two axes, `None` for a side
 that runs to the edge; every side that stops short gets a mid-post or a
@@ -236,16 +242,47 @@ scene.add_linear_axis("shutter", objects=["guard/door"], axis=(0, 0, 1), speed=0
 
 The window across the front takes one mid-rail (a third `HFSB6-3030-1040`
 and two more brackets), and the sheets join the bill after the frame —
-one line per size (`PC panel 1052x952 t5` x2: the back and the top are the
-same sheet), the door one line (`PC door 1070x450 t5`). The pack sells
-profiles and hardware, not sheets, so those lines carry no part number;
-`panel=` is the thickness, `panel_material=` what the lines say (PC,
-acrylic and PET are drawn see-through), `door_model=` the leaf's name. How
-the leaf opens is the cell's: a linear axis lifts it (as above) or slides
-it, and its stops are the limit switches an interlock waits on.
+one line per size, the door one line (`PC door 1070x450 t5`). `panel=` is
+the thickness, `panel_material=` the sheet (PC, acrylic and PET are drawn
+see-through), `door_model=` the leaf's name. How the leaf opens is the
+cell's: a linear axis lifts it (as above) or slides it, and its stops are
+the limit switches an interlock waits on.
+
+How a sheet is held is `panel_mount`. `"slot"` sets it into the slots of
+the members around its bay — 6 mm into each, on their centre line — and
+its line is the sheet by size (`PC panel 1052x952 t5` x2: the back and the
+top are the same sheet), with no part number. `"bracket"` bolts it to the
+brackets in the corners of its bay, which is how a frame joined with
+brackets takes a panel: the sheet is a millimetre short of the bay on every
+side, stands outside the brackets flush with the frame's face, and takes
+four screws into brackets tapped for them. Where the pack sells the sheet
+drilled to order, the line is that article — and the default is `"bracket"`
+for a sheet the pack sells, `"slot"` otherwise:
+
+```python
+guard = bt.parts.frame_unit(scene, "guard", (0.96, 1.0, 0.76), (0.0, 0.0, top),
+                            catalog="misumi/hfs/6-series", template="enclosure", panel_material="PET")
+# PYA4H-898-698-5-F876-G676-N5 x2, PYA4H-938-698-5-F916-G676-N5 x2, PYA4H-938-898-5-F916-G876-N5 x1
+# HBLFSN6-C-SET x20 (the joints in the sheets' corners, tapped), HBLFSN6-SET x4, HCBM5-8 x20
+```
+
+The part number is the sheet: PET, long side x short side, thickness, and
+the pitch of its four holes — each 11 mm in from the edge, where the
+brackets' taps are. The joints in a sheet's corners become the tapped
+bracket; a corner two sheets share, or one where no joint was declared,
+takes a bracket of its own. A sheet the pack does not list at that size —
+a strip beside a window, a wall of two metres — is still bolted, and its
+line says so instead of naming an article (`PET panel 118x698 t5, 4 holes
+(not a size … lists)`), the way a frame design tool marks a panel that is
+outside the standard.
 `examples/assembly/misumi_frame_cell_demo.py` builds a screwdriving cell
 this way and sizes its guard to the program, face by face, with
-[`min_clearance(to=...)`](timeline-assertions.md#clearance).
+[`min_clearance(to=...)`](timeline-assertions.md#clearance). Its base plate
+is a [made part](parts-and-bom.md#made-parts-a-plate-has-no-part-number)
+whose holes come from [what is bolted to it](assembly.md#joints-the-cell-is-built-with),
+and its shutter is lifted by [an air cylinder ordered by model number](pneumatics.md)
+— `cylinder(catalog=, carries=["guard/door"])` — with its switches, speed
+controllers and valve on the bill under it.
 
 For a shape no template has, [`FrameUnit`][botrail.parts.FrameUnit] takes
 the members one by one — `member(tag, frm, to, section=, wide=)` in the
@@ -254,6 +291,84 @@ side runs along; left out, a horizontal member stands on edge and a vertical
 one turns it along x), `joint(a, b)` for every bracketed pair, `cap`, `foot`,
 `panel(tag, size, at, material=)`, `door(size, at)`, `frame` — and `build()`
 cuts and counts the same way.
+
+### The bill a frame design tool gives
+
+A frame is usually drawn in its maker's design tool, and what that tool
+exports is the order: MISUMI FRAMES writes a parts list of part numbers
+and counts. The frame generators aim at the same list from the same frame
+— not at importing the tool's file. Three things in it are not cut
+lengths:
+
+**Brackets come as sets, and there are three of them.** `joint(a, b)` puts
+one bracket in the corner the two members make that faces the middle of
+the unit; `joint(a, b, toward=point)` faces it elsewhere, so a cross member
+in the middle of a rail takes one either side. Where the two members share
+a face of two slot rows (60 mm), the bracket is the two-row one
+(`HBLFSD6-SET`); where the bracket holds a panel, the tapped one.
+
+**End machining is part of the profile's number.** `member(..., tap="frm")`
+or `tap(tag, "to")` threads an end — the hole a screw-in foot or a caster
+goes into — and the article says so: `HFS6-3030-800-LTP` (the first end),
+`-RTP` (the second), `-LTP-RTP`. Members of one length are separate lines
+when their machining differs.
+
+**Feet are articles too**, chosen by kind and by the leg's section:
+`frame_unit(..., feet="adjuster_unit", foot=0.06)` stands the legs 60 mm
+off the floor on plate adjusters (`HAJPS6` under a 30 mm leg, `HAJPS6060`
+under a 60 mm one), `"caster_unit"` on caster plates, `"adjuster_pad"` on
+pads that screw into the legs — which are then ordered tapped. A
+combination the pack does not list is refused (a screw-in pad under a
+60 mm leg, any foot under a 30 x 60 one), and `foot=` is how high the feet
+hold the legs where the pack does not state it. Under a frame that stands on its lower ring, `foot(tag, end="frm")`
+puts a foot under the end of a horizontal member.
+
+MISUMI publishes the parts lists of its design cases, and they are the
+yardstick. Case 041, a storage shelf of 630 x 280 x 625 — two rings of two
+rails and six cross members, four posts, an adjuster under each corner —
+is `HFS6-3030-220` x12, `-440` x4, `-630` x4, `HBLFSN6-SET` x56 and
+`HAJPS6` x4; declared member by member, the same frame orders exactly
+that. So does MISUMI's worked example of a panel on brackets: two 400 mm
+and two 340 mm profiles, `HBLFSN6-C-SET` x4, `HCBM5-8` x4 and
+`ACAE4H-338-338-5-F316-G316-N5`.
+[`examples/assembly/frame_parts_list.py`](https://github.com/botrail/botrail/blob/main/examples/assembly/frame_parts_list.py)
+builds both and prints them beside MISUMI's lists, line by line.
+
+What a pack does not know it does not print. The current MISUMI pack
+carries no height, load rating or mass for the feet and the bracket sets,
+and lists panels only at sizes MISUMI's own published examples show;
+polycarbonate with holes is not in it.
+
+### Rating a rail against the maker's guide
+
+A frame maker rates a profile by the load that bends it a set fraction of
+its length — MISUMI: a thousandth, "the practical maximum load" — and its
+design tool shows that load for a member you click. Say what a horizontal
+member carries and botrail holds it to the same figure:
+
+```python
+base = bt.parts.frame_unit(scene, "base", (0.945, 1.0, 0.74), catalog="misumi/hfs/6-series",
+                           legs="6060", rails="3060", foot=0.06,
+                           loads={"rail_top_x0": {"kg": 62.5, "spread": True},
+                                  "rail_top_x1": {"kg": 62.5, "spread": True}})
+bt.assembly.frame_loads(scene)
+# [{"unit": "base", "member": "rail_top_x0", "model": "HFS6-3060-945", "length_mm": 945.0,
+#   "load_kg": 62.5, "load": "spread", "ends": "supported",
+#   "deflection_mm": 0.47, "limit_mm": 0.945, "allowable_kg": 126.0}, …]
+bt.assembly.check_frames(scene)     # frame_deflection_over (warning) when a rail bends past the limit
+```
+
+A load is `kg` at the member's middle, or `{"kg": …, "spread": True}`
+along it; `"ends": "fixed"` rates it the way MISUMI rates a member of a
+bracketed unit rather than a single profile
+([`FrameUnit.load`][botrail.parts.FrameUnit.load] is the same declaration
+member by member). The stiffness is the pack's — Young's modulus and the
+second moment of each section, for the side that stands upright — and the
+formula is the published one, so the result is the maker's guide table:
+a 30 x 30 profile a metre long carries 95 N at its middle with its ends
+supported. It is one member under one load. The joints, the legs and the
+frame as a whole are not rated, and a unit nobody declared a load for
+reports `frame_load_unknown`.
 
 The members are the massing: boxes at the real section, which a robot can
 hit. In full detail each member is drawn as an extrusion over its box, the
@@ -274,10 +389,40 @@ a cap is a plate just past the cut end, the pack's own where it ships one
 (authored in the section's frame, x along `w`, y along `d`, centred, the
 outer face toward +Z and the pegs going −Z), a plain black plate otherwise.
 Bolts and nuts sit inside the slots and are not drawn at all, but they are
-still counted — on one hidden resident each (`<name>/hardware/bolts/lot`),
-because a BOM line has to stand for something in the scene. `detail`
-changes what you see and nothing else. A pack's `bracket`, `cap` and `foot`
+still counted — as [items](parts-and-bom.md#items-what-is-bought-but-has-no-body)
+of the unit (`<name>/hardware/bolts`), lines of the bill with no body in the
+scene. `detail` changes what you see and nothing else. A pack's `bracket`, `cap` and `foot`
 components can also name a `trim` of their own.
+
+### Building a unit again
+
+`frame_unit` and `FrameUnit` record themselves on the unit's part — the
+template's call, or for a frame placed member by member, what was placed —
+and the record travels with the project file. ([`plate`][botrail.parts.plate],
+a [made part](parts-and-bom.md#made-parts-a-plate-has-no-part-number),
+records itself the same way, and so do [`cylinder`][botrail.parts.cylinder],
+[`actuator`][botrail.parts.actuator] and
+[`linear_guide`][botrail.parts.linear_guide] — a longer stroke or a longer
+rail is one `rebuild`.) So a cell that was saved and
+opened again still knows that its base is a `frame_unit` of this size, not
+sixty boxes:
+
+```python
+scene = bt.Scene.load_project("cell.botrail")
+scene.part("base")["generator"]            # {"name": "frame_unit", "args": {"size": [0.8, 0.6, 0.72], …}}
+bt.parts.rebuild(scene, "base", size=(0.9, 0.6, 0.72))
+```
+
+[`rebuild`][botrail.parts.rebuild] takes everything under the name out
+([`remove`][botrail.parts.remove]) and calls the same generator with the
+recorded arguments and your changes: the members, the cut list and the
+bill follow. What was done to the unit after it was generated — a part
+re-pinned, a door hooked to an axis — is the generator's output again, so
+apply it afterwards by name, the way botrail's own state is re-applied
+after a USD import. A change the pack refuses (a length it does not cut)
+leaves the unit as it was. The generated Python still lists the boxes one
+by one and writes the record back beside them; it does not fold them into
+the generator's call, so nothing done to them since is lost.
 
 ## Bringing shapes from CAD — the Geometry Provider pattern
 
@@ -315,6 +460,12 @@ generated part. What botrail keeps is the *meaning* (this is a bracket,
 model BR-120, one of them, 0.35 kg, standing there); the shape stays the
 provider's business, and can be regenerated there without the cell
 noticing anything but the geometry.
+
+A whole machine out of a mechanical CAD — a STEP assembly of hundreds of
+parts — is the same pattern with the three steps in one call:
+[`bt.cad.load_step`](step-import.md) reads the file with a CAD kernel,
+stands it in the scene as a few pictures, and leaves a record for every
+part under the CAD's own names.
 
 The [model catalog](robots.md#the-model-catalog) is the same pattern with
 the identity already attached: `Robot.from_catalog` (and

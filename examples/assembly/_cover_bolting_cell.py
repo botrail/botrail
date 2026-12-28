@@ -56,18 +56,31 @@ def panel(scene, position, robot, *, bench_top, catalog):
     return panel
 
 
+NEST_BAR = 0.018    # the nest's side bars, square: what its screws pass through
+
+
+def nest_screws(housing_size) -> dict[str, tuple[float, float]]:
+    """Where the nest's four screws stand, from the housing's centre
+    (metres) — two through each side bar — by the name each head is drawn
+    under (`fixture/bolt<key>`)."""
+    w, d, _ = housing_size
+    return {f"{sign}_{j}": (sign * (w / 2 + 0.012), dy)
+            for sign in (-1, 1) for j, dy in enumerate((-d / 2 - 0.010, d / 2 + 0.010))}
+
+
 def fixtures(scene, *, housing_xy, stock_xy, top, housing_size, cover_size):
     """Side-locating nest and cover stock pocket, clear of the joint faces."""
     hx, hy = housing_xy
     sx, sy = stock_xy
     w, d, _ = housing_size
+    screws = nest_screws(housing_size)
     # Recessed fixture: the workpiece remains on the original table datum.
     for sign in (-1, 1):
-        box(scene, f"fixture/side{sign}", (0.018, d + 0.034, 0.018),
+        box(scene, f"fixture/side{sign}", (NEST_BAR, d + 0.034, NEST_BAR),
             (hx + sign * (w / 2 + 0.012), hy, top + 0.009), DARK, collision=True)
-        for j, dy in enumerate((-d / 2 - 0.010, d / 2 + 0.010)):
-            cylinder(scene, f"fixture/bolt{sign}_{j}", 0.004, 0.004,
-                     (hx + sign * (w / 2 + 0.012), hy + dy, top + 0.020))
+        for j in (0, 1):
+            x, y = screws[f"{sign}_{j}"]
+            cylinder(scene, f"fixture/bolt{sign}_{j}", 0.004, 0.004, (hx + x, hy + y, top + 0.020))
         box(scene, f"fixture/end{sign}", (w + 0.006, 0.012, 0.012),
             (hx, hy + sign * (d / 2 + 0.009), top + 0.006), DARK, collision=True)
     scene.set_part("fixture", kind="group", manufacturer="botrail", model="GH-160 locating nest",

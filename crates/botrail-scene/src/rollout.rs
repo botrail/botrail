@@ -3867,6 +3867,13 @@ struct Rollout {
     /// cargo, sinks) skip these; empty when `physics` is off, so the
     /// kinematic bake never changes. Populated by `init_physics`.
     dynamic_names: Vec<String>,
+    /// Loose parts seated on a lifter's tray and held off their rest:
+    /// `(name, the z of the underside they were taken from)`. A part
+    /// leaves the list when the floor under it is back below that height.
+    lifted: Vec<(String, f64)>,
+    /// Everything a tray holds up this tick — the seated parts and what
+    /// rides them. Off the belt: a conveyor does not advect these.
+    raised: Vec<String>,
     /// A bake with no program at all runs until this clock instead of
     /// ending at once (`Scene::simulate_physics_with`): the world under
     /// gravity, nothing choreographed.
@@ -4224,15 +4231,190 @@ struct BeltBody {
     back: f64,
     v: (f64, f64),
     w: (f64, f64),
+    /// World bounds: what it stands on is found by these.
+    lo: [f64; 3],
+    hi: [f64; 3],
+}
+
+/// How far a rider's underside may sink into (first) or float over
+/// (second) the top of the rider under it and still stand on it (m): a
+/// part is set on its pallet to the millimetre, or left the few
+/// millimetres clear a placed part is authored with.
+const STANDS_ON: (f64, f64) = (0.001, 0.006);
+
+/// How far above a part's underside a tray's floor must stand before the
+/// part is taken up (m): numerical slack, far under a tick's travel.
+const SEAT_TOL: f64 = 1e-9;
+
+impl Rollout {
+    /// The lifters' trays, after this tick's device motion.
+    ///
+    /// A tray holds the loose parts whose origin lies in its box. The
+    /// lowest of them is the one that sits on its floor — the *seated*
+    /// part: it is held no lower than the floor (the highest, where two
+    /// lifters share it) and comes back down with the floor to the height
+    /// it was taken from. Everything else in the box rides the seated
+    /// part: a workpiece on a pallet goes up with the pallet, and one a
+    /// robot sets on the raised pallet comes down with it.
+    ///
+    /// Poses are read through `moved`, so a part the belt advanced this
+    /// tick is raised from where the belt left it, in the same record.
+    fn carry_on_trays(
+        &mut self,
+        moved: &mut Vec<(String, Isometry3<f64>, Vector3<f64>)>,
+        attached: &std::collections::HashSet<String>,
+        driven: &[String],
+        dt: f64,
+    ) {
+        // Each tray where it stands now: its pose and the z of its floor.
+        let trays: Vec<(Isometry3<f64>, Vector3<f64>, f64)> = self
+            .devices
+            .iter()
+            .filter_map(|d| match d {
+                DeviceRuntime::Axis {
+                    axis,
+                    position,
+                    tray: Some((pose, half)),
+                    ..
+                } => {
+                    let mut at = *pose;
+                    at.translation.vector += *axis * *position;
+                    Some((at, *half, at.translation.z - half.z))
+                }
+                _ => None,
+            })
+            .collect();
+        if trays.is_empty() {
+            return;
+        }
+        // What each tray holds: `(obstacle, its underside)`, lowest first.
+        let mut held_by: Vec<Vec<(usize, f64)>> = vec![Vec::new(); trays.len()];
+        for (i, obstacle) in self.world.obstacles().iter().enumerate() {
+            let loose = !obstacle.stopper
+                && !attached.contains(&obstacle.name)
+                && !self.dynamic_names.iter().any(|d| d == &obstacle.name)
+                && !driven.iter().any(|d| d == &obstacle.name);
+            if !loose {
+                // What a robot (or the engine) has taken is no longer
+                // the tray's to set down.
+                continue;
+            }
+            let pose = moved
+                .iter()
+                .rev()
+                .find(|(n, _, _)| n == &obstacle.name)
+                .map(|(_, pose, _)| *pose)
+                .unwrap_or(obstacle.pose);
+            let mut under = None;
+            for (k, (at, half, _)) in trays.iter().enumerate() {
+                if !inside_zone(at, half, &pose) {
+                    continue;
+                }
+                if under.is_none() {
+                    under = self.world.obstacle_colliders[i]
+                        .aabb(&pose)
+                        .map(|(lo, _)| lo[2]);
+                }
+                if let Some(under) = under {
+                    held_by[k].push((i, under));
+                }
+            }
+        }
+        for held in &mut held_by {
+            held.sort_by(|a, b| a.1.total_cmp(&b.1));
+        }
+        // The seated parts: each stands on the highest floor under it, or
+        // at its rest.
+        let mut shifts: Vec<(usize, f64)> = Vec::new();
+        let mut still: Vec<(String, f64)> = Vec::new();
+        let mut raised: Vec<String> = Vec::new();
+        for (k, held) in held_by.iter().enumerate() {
+            let Some(&(seated, under)) = held.first() else {
+                continue;
+            };
+            if shifts.iter().any(|(i, _)| *i == seated) {
+                continue;
+            }
+            let floor = held_by
+                .iter()
+                .zip(&trays)
+                .skip(k)
+                .filter(|(other, _)| other.first().is_some_and(|(i, _)| *i == seated))
+                .map(|(_, (_, _, floor))| *floor)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let name = &self.world.obstacles()[seated].name;
+            let rest = match self.lifted.iter().find(|(n, _)| n == name) {
+                Some((_, rest)) => *rest,
+                // Not yet reached: the floor is still under it.
+                None if floor <= under + SEAT_TOL => {
+                    shifts.push((seated, 0.0));
+                    continue;
+                }
+                None => under,
+            };
+            let stand = rest.max(floor);
+            shifts.push((seated, stand - under));
+            if stand > rest + SEAT_TOL {
+                still.push((name.clone(), rest));
+                raised.push(name.clone());
+            }
+        }
+        // The rest ride the part their tray seats.
+        let seats = shifts.len();
+        for held in &held_by {
+            let Some(&(seated, _)) = held.first() else {
+                continue;
+            };
+            let shift = shifts[..seats]
+                .iter()
+                .find(|(i, _)| *i == seated)
+                .map_or(0.0, |(_, dz)| *dz);
+            let up = still
+                .iter()
+                .any(|(n, _)| n == &self.world.obstacles()[seated].name);
+            for &(i, _) in &held[1..] {
+                if shifts.iter().any(|(j, _)| *j == i) {
+                    continue;
+                }
+                shifts.push((i, shift));
+                if up {
+                    raised.push(self.world.obstacles()[i].name.clone());
+                }
+            }
+        }
+        self.lifted = still;
+        self.raised = raised;
+        for (i, dz) in shifts {
+            if dz.abs() <= 1e-12 {
+                continue;
+            }
+            let obstacle = &self.world.obstacles()[i];
+            let velocity = Vector3::new(0.0, 0.0, dz / dt);
+            match moved.iter_mut().rev().find(|(n, _, _)| n == &obstacle.name) {
+                Some((_, pose, v)) => {
+                    pose.translation.vector.z += dz;
+                    *v += velocity;
+                }
+                None => {
+                    let mut pose = obstacle.pose;
+                    pose.translation.vector.z += dz;
+                    moved.push((obstacle.name.clone(), pose, velocity));
+                }
+            }
+        }
+    }
 }
 
 /// The stoppers a belt's riders can run into: enabled obstacles flagged
-/// [`crate::Obstacle::stopper`] whose bounds meet the zone box. Empty for
-/// the usual belt, which then advects exactly as it always has.
+/// [`crate::Obstacle::stopper`] whose bounds meet the zone box — grown to
+/// the bounds of what rides it, so a pallet wider than its belt stops
+/// against a blade that stands beside the frame. Empty for the usual
+/// belt, which then advects exactly as it always has.
 fn conveyor_blockers(
     world: &Scene,
     zone_pose: &Isometry3<f64>,
     zone_half: &Vector3<f64>,
+    riders: &[usize],
 ) -> Vec<([f64; 3], [f64; 3])> {
     if !world.obstacles().iter().any(|o| o.stopper && o.enabled) {
         return Vec::new();
@@ -4255,6 +4437,15 @@ fn conveyor_blockers(
             }
         }
     }
+    for &i in riders {
+        let Some((rlo, rhi)) = world.obstacle_colliders[i].aabb(&world.obstacles()[i].pose) else {
+            continue;
+        };
+        for k in 0..3 {
+            lo[k] = lo[k].min(rlo[k]);
+            hi[k] = hi[k].max(rhi[k]);
+        }
+    }
     world
         .obstacles()
         .iter()
@@ -4270,6 +4461,12 @@ fn conveyor_blockers(
 /// run that ends against a stopper or against the part ahead — parts are
 /// taken front to back so a queue packs up deterministically. A rider
 /// without bounds (no collider parts) rides free.
+///
+/// What stands on another rider is carried by it, not by the belt: a
+/// workpiece on a pallet goes no further than the pallet does, and stops
+/// with it at a stopper that only the pallet reaches. It is still held by
+/// what stands in its own way — a blade, the part ahead — so parts on a
+/// bed that itself lies in the zone queue as they always have.
 fn queue_against(
     world: &Scene,
     riders: &[usize],
@@ -4305,6 +4502,8 @@ fn queue_against(
                     back,
                     v: bv,
                     w: bw,
+                    lo: aabb.0,
+                    hi: aabb.1,
                 });
             }
             None => out.push((i, None)),
@@ -4316,9 +4515,33 @@ fn queue_against(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(a.index.cmp(&b.index))
     });
+    // The rider each one stands on, if any: its middle over that rider,
+    // its underside on that rider's top — the highest such, in a stack.
+    let carrier: Vec<Option<usize>> = bodies
+        .iter()
+        .map(|body| {
+            let (cx, cy) = (
+                (body.lo[0] + body.hi[0]) / 2.0,
+                (body.lo[1] + body.hi[1]) / 2.0,
+            );
+            bodies
+                .iter()
+                .enumerate()
+                .filter(|(_, under)| {
+                    under.index != body.index
+                        && (under.lo[0]..=under.hi[0]).contains(&cx)
+                        && (under.lo[1]..=under.hi[1]).contains(&cy)
+                        && body.lo[2] >= under.hi[2] - STANDS_ON.0
+                        && body.lo[2] <= under.hi[2] + STANDS_ON.1
+                })
+                .max_by(|(_, a), (_, b)| a.hi[2].total_cmp(&b.hi[2]))
+                .map(|(k, _)| k)
+        })
+        .collect();
     // The parts already placed this tick, by the back face they ended at.
     let mut settled: Vec<Wall> = Vec::new();
-    for body in bodies {
+    let mut run: Vec<f64> = vec![step; bodies.len()];
+    for (k, body) in bodies.iter().enumerate() {
         let mut limit = step;
         for (back, bv, bw) in walls.iter().chain(settled.iter()) {
             if overlaps(body.v, *bv) && overlaps(body.w, *bw) && *back >= body.front - 1e-9 {
@@ -4326,8 +4549,23 @@ fn queue_against(
             }
         }
         let limit = limit.max(0.0);
-        out.push((body.index, (limit < step).then_some(limit)));
+        run[k] = limit;
         settled.push((body.back + limit, body.v, body.w));
+    }
+    // What is carried goes no further than its carrier — bottom of a
+    // stack first. (The part behind it was placed against where it would
+    // have gone by itself: exact unless a stack overhangs its carrier.)
+    let mut carried: Vec<usize> = (0..bodies.len())
+        .filter(|k| carrier[*k].is_some())
+        .collect();
+    carried.sort_by(|a, b| bodies[*a].lo[2].total_cmp(&bodies[*b].lo[2]));
+    for k in carried {
+        if let Some(under) = carrier[k] {
+            run[k] = run[k].min(run[under]);
+        }
+    }
+    for (k, body) in bodies.iter().enumerate() {
+        out.push((body.index, (run[k] < step).then_some(run[k])));
     }
     out
 }
@@ -4367,6 +4605,8 @@ enum DeviceRuntime {
         stops: Vec<(String, f64, usize)>,
         /// The position-feedback word lane, when the axis records one.
         encoder: Option<usize>,
+        /// A lifter's tray at `position = 0`: pose and half extents.
+        tray: Option<(Isometry3<f64>, Vector3<f64>)>,
     },
     Source {
         name: String,
@@ -5320,6 +5560,7 @@ impl Rollout {
                         position,
                         stops,
                         encoder,
+                        tray,
                         ..
                     } => {
                         let encoder = encoder_lane(*encoder, *position);
@@ -5352,6 +5593,7 @@ impl Rollout {
                             lane,
                             stops,
                             encoder,
+                            tray: tray.map(|(pose, size)| (pose, size / 2.0)),
                         }
                     }
                     DeviceKind::Source {
@@ -5871,6 +6113,8 @@ impl Rollout {
             lighting: crate::raster::Lighting::default(),
             render_decimate: None,
             dynamic_names: Vec::new(),
+            lifted: Vec::new(),
+            raised: Vec::new(),
             hold_until: None,
             settle_from: None,
             rest_since: None,
@@ -8166,10 +8410,12 @@ impl Rollout {
                                 // advection.
                                 && !self.dynamic_names.iter().any(|d| d == &obstacle.name)
                                 && !driven.iter().any(|d| d == &obstacle.name)
+                                // Nor what a lifter holds up off the belt.
+                                && !self.raised.iter().any(|d| d == &obstacle.name)
                         })
                         .map(|(i, _)| i)
                         .collect();
-                    let blockers = conveyor_blockers(&self.world, zone_pose, zone_half);
+                    let blockers = conveyor_blockers(&self.world, zone_pose, zone_half, &riders);
                     if blockers.is_empty() {
                         for i in riders {
                             let obstacle = &self.world.obstacles()[i];
@@ -8504,6 +8750,7 @@ impl Rollout {
         for (lane, value) in word_updates {
             self.set_word(lane, t, value);
         }
+        self.carry_on_trays(&mut moved, &attached, &driven, dt);
         for (name, pose, velocity) in &moved {
             let rest = self
                 .world
@@ -17010,6 +17257,7 @@ mod device_tests {
                 stops: Vec::new(),
                 coils: Vec::new(),
                 encoder: false,
+                tray: None,
             },
         });
         scene.upsert_sequence(Sequence {
@@ -17083,6 +17331,7 @@ mod device_tests {
                 stops: vec![("closed".into(), 0.0), ("open".into(), 0.3)],
                 coils: Vec::new(),
                 encoder: false,
+                tray: None,
             },
         });
         scene.upsert_sequence(Sequence {
@@ -17121,6 +17370,84 @@ mod device_tests {
         );
         assert!(open.value_at(tl.duration) && !closed.value_at(tl.duration));
         assert!(matches!(closed.kind, LaneKind::Sensor));
+
+        // A stop is a limit switch with a wire: a scenario breaks it like
+        // a sensor's. Stuck off (or open, unbound: low), the axis still
+        // arrives — `device_done` is in-position — and the program that
+        // reads the switch waits on it for good, the timeout naming the
+        // force.
+        use crate::seq::{Fault, FaultKind, Scenario};
+        let limit = RolloutOptions {
+            max_duration: 3.0,
+            ..RolloutOptions::default()
+        };
+        for (name, kind) in [
+            ("stuck", FaultKind::StuckAt(false)),
+            ("cut", FaultKind::Open),
+        ] {
+            scene
+                .upsert_scenario(Scenario {
+                    name: name.into(),
+                    signals: vec![],
+                    obstacles: vec![],
+                    joints: vec![],
+                    faults: vec![Fault {
+                        target: "lift/open".into(),
+                        kind,
+                    }],
+                })
+                .unwrap();
+            let err = scene
+                .simulate_sequences_scenario(&["open"], Some(name), &limit)
+                .unwrap_err();
+            assert!(
+                matches!(&err, SeqError::Timeout { name, forced, .. }
+                    if name == "at_open" && forced == &[("lift/open".to_string(), false)]),
+                "{err:?}"
+            );
+        }
+        // Stuck on, the lane is a level from t = 0 and never an edge.
+        scene
+            .upsert_scenario(Scenario {
+                name: "welded".into(),
+                signals: vec![],
+                obstacles: vec![],
+                joints: vec![],
+                faults: vec![Fault {
+                    target: "lift/closed".into(),
+                    kind: FaultKind::StuckAt(true),
+                }],
+            })
+            .unwrap();
+        let welded = scene
+            .simulate_sequences_scenario(&["open"], Some("welded"), &options)
+            .unwrap();
+        let lane = welded
+            .signals
+            .iter()
+            .find(|s| s.name == "lift/closed")
+            .unwrap();
+        assert_eq!(lane.edges, vec![(0.0, true)]);
+        // The axis itself is an output, and a stop it does not have is nothing.
+        for target in ["lift", "lift/ajar"] {
+            let mut bad = scene.clone();
+            bad.upsert_scenario(Scenario {
+                name: "bad".into(),
+                signals: vec![],
+                obstacles: vec![],
+                joints: vec![],
+                faults: vec![Fault {
+                    target: target.into(),
+                    kind: FaultKind::Open,
+                }],
+            })
+            .unwrap();
+            let refused = bad.apply_scenario("bad").unwrap_err().to_string();
+            assert!(
+                refused.contains("is not a sensor or an internal signal"),
+                "{refused}"
+            );
+        }
         let track = &tl.objects[0];
         let poses = scene
             .fk(&tl.robots[0].trajectory.sample(tl.duration))
@@ -17148,6 +17475,213 @@ mod device_tests {
         });
         let err = scene.simulate_sequence("bad", &options).unwrap_err();
         assert!(err.to_string().contains("no stop `ajar`"), "{err}");
+    }
+
+    /// A lifter's tray: the plate starts 8 mm under a pallet, takes it up
+    /// when it meets it, and sets it down where it took it. A second
+    /// lifter under the same pallet does not move it twice, what stands
+    /// on the pallet rides it, and a part beside the tray stays.
+    #[test]
+    fn a_tray_lifts_what_its_floor_meets_and_sets_it_down() {
+        let mut scene = sample_scene();
+        let slab = |x: f64, y: f64, z: f64| Geometry::Box {
+            size: Vector3::new(x, y, z),
+        };
+        // Two plates, tops at z = 0.100, each under one edge of the pallet.
+        for (name, x) in [("left", 0.5), ("right", 0.7)] {
+            scene
+                .add_obstacle(name, slab(0.04, 0.2, 0.01), iso(x, 0.0, 0.095))
+                .unwrap();
+        }
+        // The pallet rests 8 mm above them (on its belt), 12 mm thick.
+        scene
+            .add_obstacle("pallet", slab(0.3, 0.2, 0.012), iso(0.6, 0.0, 0.114))
+            .unwrap();
+        // A workpiece on the pallet, and a part beside the tray.
+        scene
+            .add_obstacle("work", slab(0.1, 0.1, 0.02), iso(0.62, 0.0, 0.130))
+            .unwrap();
+        scene
+            .add_obstacle("bystander", slab(0.05, 0.05, 0.012), iso(1.2, 0.0, 0.114))
+            .unwrap();
+        let lifter = |plate: &str, speed: f64| DeviceKind::LinearAxis {
+            objects: vec![plate.into()],
+            axis: Unit::new_normalize(Vector3::z()),
+            speed,
+            position: 0.0,
+            range: (0.0, 0.03),
+            stops: vec![("down".into(), 0.0), ("up".into(), 0.03)],
+            coils: Vec::new(),
+            encoder: false,
+            // Over the pallet's middle, its floor on the plates' tops.
+            tray: Some((iso(0.6, 0.0, 0.13), Vector3::new(0.3, 0.2, 0.06))),
+        };
+        // The right lifter is the slower: the pallet follows the higher floor.
+        for (name, plate, speed) in [("lift_l", "left", 0.1), ("lift_r", "right", 0.05)] {
+            scene.upsert_device(Device {
+                name: name.into(),
+                kind: lifter(plate, speed),
+            });
+        }
+        let go = |stop: &str| -> Vec<Action> {
+            ["lift_l", "lift_r"]
+                .iter()
+                .map(|d| Action::Device {
+                    device: d.to_string(),
+                    command: DeviceCommand::MoveToStop(stop.into()),
+                })
+                .collect()
+        };
+        let both = || {
+            Condition::All(vec![
+                Condition::DeviceDone {
+                    device: "lift_l".into(),
+                },
+                Condition::DeviceDone {
+                    device: "lift_r".into(),
+                },
+            ])
+        };
+        scene.upsert_sequence(Sequence {
+            name: "cycle".into(),
+            steps: vec![
+                step("raise", go("up"), both()),
+                step("hold", vec![], Condition::Elapsed { seconds: 0.2 }),
+                step("lower", go("down"), both()),
+                step("rest", vec![], Condition::Elapsed { seconds: 0.1 }),
+            ],
+        });
+        let tl = scene
+            .simulate_sequence("cycle", &RolloutOptions::default())
+            .unwrap();
+        let z = |name: &str, t: f64| {
+            let track = tl.objects.iter().find(|o| o.name == name);
+            match track {
+                Some(track) => {
+                    SequenceTimeline::object_pose(track, &[], t)
+                        .unwrap()
+                        .translation
+                        .z
+                }
+                None => scene.obstacle_named(name).unwrap().pose.translation.z,
+            }
+        };
+        // Before the faster plate has covered the 8 mm, nothing has moved it.
+        assert!((z("pallet", 0.0) - 0.114).abs() < 1e-12);
+        assert!(
+            (z("pallet", 0.07) - 0.114).abs() < 1e-12,
+            "{}",
+            z("pallet", 0.07)
+        );
+        // From contact it rides the faster plate: at 0.2 s that plate is
+        // 20 mm up, 12 mm past the pallet's underside.
+        assert!(
+            (z("pallet", 0.2) - 0.126).abs() < 1e-9,
+            "{}",
+            z("pallet", 0.2)
+        );
+        // Up: 30 mm of stroke less the 8 mm of gap — and once, not twice.
+        assert!(
+            (z("pallet", 0.7) - 0.136).abs() < 1e-9,
+            "{}",
+            z("pallet", 0.7)
+        );
+        assert!((z("left", 0.7) - 0.125).abs() < 1e-9);
+        // Down again: back on its rest, exactly, with the plates below it.
+        let end = tl.duration;
+        assert!(
+            (z("pallet", end) - 0.114).abs() < 1e-12,
+            "{}",
+            z("pallet", end)
+        );
+        assert!((z("left", end) - 0.095).abs() < 1e-12);
+        // The workpiece went up and came down on the pallet.
+        assert!((z("work", 0.07) - 0.130).abs() < 1e-12);
+        assert!((z("work", 0.7) - 0.152).abs() < 1e-9, "{}", z("work", 0.7));
+        assert!((z("work", end) - 0.130).abs() < 1e-9, "{}", z("work", end));
+        // Beside the tray nothing moved at all.
+        assert!(tl.objects.iter().all(|o| o.name != "bystander"));
+    }
+
+    /// What a lifter holds up is off the belt: a running conveyor carries
+    /// the pallet to the lifter, not on while it is raised, and on again
+    /// once it is set down.
+    #[test]
+    fn a_raised_part_is_off_the_belt() {
+        let mut scene = sample_scene();
+        let slab = |x: f64, y: f64, z: f64| Geometry::Box {
+            size: Vector3::new(x, y, z),
+        };
+        scene
+            .add_obstacle("plate", slab(0.04, 0.2, 0.01), iso(0.6, 0.0, 0.095))
+            .unwrap();
+        scene
+            .add_obstacle("pallet", slab(0.3, 0.2, 0.012), iso(0.5, 0.0, 0.114))
+            .unwrap();
+        scene.upsert_device(Device {
+            name: "belt".into(),
+            kind: DeviceKind::Conveyor {
+                zone_pose: iso(0.8, 0.0, 0.15),
+                zone_size: Vector3::new(2.0, 0.3, 0.2),
+                velocity: Vector3::new(0.1, 0.0, 0.0),
+                running: true,
+                encoder: false,
+            },
+        });
+        scene.upsert_device(Device {
+            name: "lift".into(),
+            kind: DeviceKind::LinearAxis {
+                objects: vec!["plate".into()],
+                axis: Unit::new_normalize(Vector3::z()),
+                speed: 0.1,
+                position: 0.0,
+                range: (0.0, 0.03),
+                stops: vec![("down".into(), 0.0), ("up".into(), 0.03)],
+                coils: Vec::new(),
+                encoder: false,
+                tray: Some((iso(0.6, 0.0, 0.13), Vector3::new(0.3, 0.2, 0.06))),
+            },
+        });
+        let go = |stop: &str| {
+            vec![Action::Device {
+                device: "lift".into(),
+                command: DeviceCommand::MoveToStop(stop.into()),
+            }]
+        };
+        let done = || Condition::DeviceDone {
+            device: "lift".into(),
+        };
+        scene.upsert_sequence(Sequence {
+            name: "cycle".into(),
+            steps: vec![
+                step("arrive", vec![], Condition::Elapsed { seconds: 0.5 }),
+                step("raise", go("up"), done()),
+                step("hold", vec![], Condition::Elapsed { seconds: 0.5 }),
+                step("lower", go("down"), done()),
+                step("leave", vec![], Condition::Elapsed { seconds: 0.5 }),
+            ],
+        });
+        let tl = scene
+            .simulate_sequence("cycle", &RolloutOptions::default())
+            .unwrap();
+        let track = tl.objects.iter().find(|o| o.name == "pallet").unwrap();
+        let at = |t: f64| {
+            SequenceTimeline::object_pose(track, &[], t)
+                .unwrap()
+                .translation
+        };
+        let span = |name: &str| tl.step_spans.iter().find(|s| s.name == name).unwrap();
+        // It rides the belt in...
+        assert!((at(0.4).x - 0.54).abs() < 1e-9, "{}", at(0.4).x);
+        // ...stands still while it is up (raised from mid-hold on)...
+        let hold = span("hold");
+        let (a, b) = (at(hold.start + 0.1), at(hold.end - 0.1));
+        assert!(a.z > 0.13 && (a.x - b.x).abs() < 1e-12, "{a:?} {b:?}");
+        // ...and rides on once it is back on the belt.
+        let leave = span("leave");
+        let (c, d) = (at(leave.start + 0.1), at(leave.end));
+        assert!((c.z - 0.114).abs() < 1e-12, "{}", c.z);
+        assert!(d.x - c.x > 0.03, "{} -> {}", c.x, d.x);
     }
 
     /// What an axis drives is checked against the robots every tick: a
@@ -17180,6 +17714,7 @@ mod device_tests {
                 stops: vec![("open".into(), 0.0), ("closed".into(), 0.3)],
                 coils: Vec::new(),
                 encoder: false,
+                tray: None,
             },
         });
         scene.upsert_sequence(Sequence {
@@ -17420,6 +17955,152 @@ mod device_tests {
         assert!(!travel.integer);
         assert!((travel.value_at(3.0) - 1.5).abs() < 1e-9, "{travel:?}");
         assert!((travel.value_at(1.0) - 0.5).abs() < 1e-9);
+    }
+
+    /// A pallet wider than its belt stops against a blade that stands
+    /// beside the frame — outside the belt's zone, in the pallet's path —
+    /// and a part that fits the belt runs past the same blade.
+    #[test]
+    fn a_pallet_wider_than_its_belt_stops_against_a_blade_beside_it() {
+        let mut scene = sample_scene();
+        scene
+            .add_obstacle(
+                "pallet",
+                Geometry::Box {
+                    size: Vector3::new(0.3, 0.32, 0.012),
+                },
+                iso(0.2, 0.0, 0.506),
+            )
+            .unwrap();
+        // A workpiece on the pallet, off its middle.
+        scene
+            .add_obstacle(
+                "work",
+                Geometry::Box {
+                    size: Vector3::new(0.1, 0.1, 0.03),
+                },
+                iso(0.25, 0.0, 0.527),
+            )
+            .unwrap();
+        scene
+            .add_obstacle(
+                "small",
+                Geometry::Box {
+                    size: Vector3::new(0.05, 0.1, 0.05),
+                },
+                iso(0.6, 0.0, 0.525),
+            )
+            .unwrap();
+        // 30 mm beyond the belt's edge, under the pallet's overhang.
+        scene
+            .add_obstacle(
+                "blade",
+                Geometry::Box {
+                    size: Vector3::new(0.02, 0.02, 0.03),
+                },
+                iso(1.0, 0.14, 0.505),
+            )
+            .unwrap();
+        scene.set_obstacle_stopper("blade", true).unwrap();
+        scene.upsert_device(Device {
+            name: "belt".into(),
+            kind: DeviceKind::Conveyor {
+                zone_pose: iso(1.0, 0.0, 0.575),
+                zone_size: Vector3::new(2.0, 0.2, 0.15),
+                velocity: Vector3::new(0.5, 0.0, 0.0),
+                running: true,
+                encoder: false,
+            },
+        });
+        scene.upsert_sequence(Sequence {
+            name: "run".into(),
+            steps: vec![step("wait", vec![], Condition::Elapsed { seconds: 2.5 })],
+        });
+        let tl = scene
+            .simulate_sequence("run", &RolloutOptions::default())
+            .unwrap();
+        let x = |name: &str, t: f64| {
+            let track = tl.objects.iter().find(|o| o.name == name).unwrap();
+            SequenceTimeline::object_pose(track, &[], t)
+                .unwrap()
+                .translation
+                .x
+        };
+        // The pallet's front face (x + 0.15) meets the blade's back (0.99).
+        assert!(
+            (x("pallet", 2.5) - 0.84).abs() < 1e-9,
+            "{}",
+            x("pallet", 2.5)
+        );
+        // What stands on the pallet stops with it, where it stood on it.
+        assert!((x("work", 2.5) - 0.89).abs() < 1e-9, "{}", x("work", 2.5));
+        assert!((x("work", 0.5) - x("pallet", 0.5) - 0.05).abs() < 1e-9);
+        // The small part fits between the blades of a wider station.
+        assert!(x("small", 2.5) > 1.5, "{}", x("small", 2.5));
+    }
+
+    /// A bed whose origin lies in the belt's zone rides the belt too — a
+    /// slip cells have. The parts on it stand on a rider, and are still
+    /// held by the blade in their own way and by the part ahead: standing
+    /// on something never carries a part through a stopper.
+    #[test]
+    fn parts_on_a_bed_that_rides_the_belt_still_queue_against_the_stopper() {
+        let mut scene = sample_scene();
+        scene
+            .add_obstacle(
+                "bed",
+                Geometry::Box {
+                    size: Vector3::new(2.0, 0.3, 0.05),
+                },
+                iso(1.0, 0.0, 0.475),
+            )
+            .unwrap();
+        let cube = Geometry::Box {
+            size: Vector3::new(0.1, 0.1, 0.05),
+        };
+        scene
+            .add_obstacle("a", cube.clone(), iso(0.2, 0.0, 0.525))
+            .unwrap();
+        scene.add_obstacle("b", cube, iso(0.0, 0.0, 0.525)).unwrap();
+        scene
+            .add_obstacle(
+                "blade",
+                Geometry::Box {
+                    size: Vector3::new(0.02, 0.2, 0.04),
+                },
+                iso(1.0, 0.0, 0.51),
+            )
+            .unwrap();
+        scene.set_obstacle_stopper("blade", true).unwrap();
+        scene.upsert_device(Device {
+            name: "belt".into(),
+            kind: DeviceKind::Conveyor {
+                zone_pose: iso(1.0, 0.0, 0.55),
+                zone_size: Vector3::new(2.0, 0.3, 0.2),
+                velocity: Vector3::new(0.5, 0.0, 0.0),
+                running: true,
+                encoder: false,
+            },
+        });
+        scene.upsert_sequence(Sequence {
+            name: "run".into(),
+            steps: vec![step("wait", vec![], Condition::Elapsed { seconds: 3.0 })],
+        });
+        let tl = scene
+            .simulate_sequence("run", &RolloutOptions::default())
+            .unwrap();
+        let x = |name: &str, t: f64| {
+            let track = tl.objects.iter().find(|o| o.name == name).unwrap();
+            SequenceTimeline::object_pose(track, &[], t)
+                .unwrap()
+                .translation
+                .x
+        };
+        // The bed rode off under them (the slip) ...
+        assert!(x("bed", 3.0) > 1.5, "{}", x("bed", 3.0));
+        // ... and `a` stands against the blade's back face (0.99), `b` against `a`.
+        assert!((x("a", 3.0) - 0.94).abs() < 1e-9, "{}", x("a", 3.0));
+        assert!((x("b", 3.0) - 0.84).abs() < 1e-9, "{}", x("b", 3.0));
     }
 
     /// An identification reader: its presence lane as any zone sensor's,
@@ -22118,6 +22799,7 @@ mod parallel_program_tests {
                 stops: Vec::new(),
                 coils: Vec::new(),
                 encoder: false,
+                tray: None,
             },
         });
         scene.upsert_sequence(Sequence {
@@ -25108,6 +25790,7 @@ mod physics_tests {
                 stops: Vec::new(),
                 coils: Vec::new(),
                 encoder: false,
+                tray: None,
             },
         });
         let err = scene

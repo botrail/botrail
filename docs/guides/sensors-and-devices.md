@@ -130,6 +130,47 @@ robot reports itself clear before the door is commanded — not a
 different door. A lift's car is checked the same way against every robot
 that is not riding it.
 
+### A lifter: the tray
+
+An axis that points up can carry what it meets. `tray_position` and
+`tray_size` give it a tray — an upright box in the world, authored where
+it stands at `position = 0`, that rides the axis:
+
+```python
+scene.add_linear_axis("lift", objects=["lift/plate"], axis=(0, 0, 1), speed=0.1,
+                      range=(0.0, 0.03), stops={"down": 0.0, "up": 0.03},
+                      tray_position=(0.6, 0.0, 0.13), tray_size=(0.3, 0.2, 0.06))
+```
+
+The tray's floor is a seat. Of the loose parts whose origin lies in the
+box, the lowest is the one the floor meets: it is raised with the floor
+*once the floor reaches its underside*, and set down again at the height
+it was taken from — so a plate that waits 8 mm under a pallet on a belt
+picks the pallet up 8 mm into its stroke, lifts it the other 22, and
+leaves it on the belt on the way down. It is contact, not capture: two
+lifters under the two edges of one pallet do not move it twice (the pallet
+stands on the higher floor), and a part the floor never reaches stays
+where it is.
+
+Everything else in the box rides the seated part — the workpiece on the
+pallet goes up with it, and one a robot sets on the raised pallet comes
+down with it. What a robot has taken while it was up is the robot's. And
+what a lifter holds up is off the belt: a conveyor that keeps running
+under a raised pallet does not carry it, and carries it again once it is
+set down.
+
+[`bt.parts.cylinder(lifts=)`](linear-motion.md#a-lifter-the-plate-takes-up-what-it-meets)
+sets the tray on a cylinder's working face.
+
+"Loose" is the belt's rule: not attached, not a stopper, not something a
+device drives — so, as with a conveyor's zone, the box takes structure
+too: a nest or a rail whose origin lies in it is a part to it, and the
+lowest of them is the one it seats. Keep the box over the plate and no
+taller than what it carries. A [lift](#lifts) is the other thing — a car that takes its
+cargo when the ride is commanded and carries vehicles whole; a tray is the
+plate of a cylinder. A horizontal axis has no tray: pushing is not
+modelled.
+
 ## Vehicles
 
 The fifth device is a guided transport vehicle: it drives an authored path

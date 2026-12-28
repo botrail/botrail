@@ -564,6 +564,18 @@ pub enum DeviceKind {
     /// With `encoder` the actual position is recorded as a word lane
     /// `<name>.encoder` (metres along `axis`, REAL) the commanding
     /// controller reads as feedback.
+    ///
+    /// A `tray` makes the axis a lifter: a box in the world, authored
+    /// where it stands at `position = 0`, that rides the axis. Its floor
+    /// is a seat. Of the loose parts whose origin lies in the box, the
+    /// lowest is the one the floor meets: it is raised with the floor
+    /// once the floor reaches its underside, and set down again at the
+    /// height it was taken from — contact, not capture, so the plate may
+    /// wait under a pallet, a second lifter under the same pallet does
+    /// not move it twice, and a part the floor never reaches stays. The
+    /// rest of the box rides that part (a workpiece on the pallet), and
+    /// what is held up is off the belt. Up-pointing axes only (a pusher
+    /// is not a lifter).
     LinearAxis {
         objects: Vec<String>,
         axis: Unit<Vector3<f64>>,
@@ -573,6 +585,7 @@ pub enum DeviceKind {
         stops: Vec<(String, f64)>,
         coils: Vec<(String, String)>,
         encoder: bool,
+        tray: Option<(Isometry3<f64>, Vector3<f64>)>,
     },
     /// Feeds parked objects onto the line, one every `interval` seconds
     /// while running. Its running state is recorded as an output-signal
@@ -882,7 +895,8 @@ pub struct Scenario {
 /// One forced input of a scenario: a stuck contact or a broken wire.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fault {
-    /// A sensor name or an internal-signal name — something with an input
+    /// A sensor name, a linear axis's stop lane (`<axis>/<stop>`, its
+    /// limit switch) or an internal-signal name — something with an input
     /// lane. Device run lanes are outputs and cannot be forced; the DIs a
     /// `device_done` / `robot_done` wait reads have no lane of their own.
     pub target: String,
@@ -2891,7 +2905,8 @@ impl Scene {
                     }
                     let name = b.point.name.as_str();
                     let has_lane = self.sensors.iter().any(|s| s.name == name)
-                        || self.signals.iter().any(|s| s.name == name);
+                        || self.signals.iter().any(|s| s.name == name)
+                        || self.is_axis_stop(name);
                     if !has_lane {
                         continue; // robot done / device done: no lane to force
                     }
@@ -2926,7 +2941,10 @@ impl Scene {
                 out.push((target.to_string(), false));
                 continue;
             }
-            let is_sensor = self.sensors.iter().any(|s| s.name == target);
+            // An axis's stop is its limit switch — a cylinder's auto
+            // switch: an input with a wire, forced like a sensor's.
+            let is_sensor =
+                self.sensors.iter().any(|s| s.name == target) || self.is_axis_stop(target);
             let is_signal = self.signals.iter().any(|s| s.name == target);
             if !(is_sensor || is_signal) {
                 let hint = if self.devices.iter().any(|d| d.name == target) {
@@ -2934,7 +2952,7 @@ impl Scene {
                 } else if self.robots.iter().any(|r| r.name == target) {
                     "a robot has no input lane; force the signal its program waits on"
                 } else {
-                    "a fault forces a sensor or an internal signal (define_signal)"
+                    "a fault forces a sensor, an axis's stop (its limit switch) or an internal signal (define_signal)"
                 };
                 return Err(SceneError::BadScenario(format!(
                     "scenario `{scenario}`: fault target `{target}` is not a sensor or an internal signal — {hint}"
@@ -2990,6 +3008,18 @@ impl Scene {
             out.push((target.to_string(), value));
         }
         Ok(out)
+    }
+
+    /// Is `name` the lane of a linear axis's named stop (`<axis>/<stop>`)
+    /// — the limit switch a controller reads?
+    pub(crate) fn is_axis_stop(&self, name: &str) -> bool {
+        self.devices.iter().any(|d| match &d.kind {
+            DeviceKind::LinearAxis { stops, .. } => name
+                .strip_prefix(d.name.as_str())
+                .and_then(|rest| rest.strip_prefix('/'))
+                .is_some_and(|stop| stops.iter().any(|(s, _)| s == stop)),
+            _ => false,
+        })
     }
 
     /// The inputs the applied scenario pins, `(lane name, value)` — set by

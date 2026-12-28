@@ -2221,11 +2221,12 @@ fn generate_python_impl(project: &ProjectFile, embed_catalog: bool) -> String {
         && project.io.nodes.is_empty()
         && project.connection_plan.is_empty()
         && project.routing.is_empty()
+        && project.parts.iter().all(|p| p.generator.is_none())
     {
         out.push_str("import botrail as bt\n\n");
     } else {
-        // Applicators and I/O node channel lists are emitted as JSON
-        // literals (see below).
+        // Applicators, I/O node channel lists and the arguments a
+        // generator recorded are emitted as JSON literals (see below).
         out.push_str("import json\n\nimport botrail as bt\n\n");
     }
     for (i, robot_msg) in project.robots.iter().enumerate() {
@@ -2508,8 +2509,17 @@ fn generate_python_impl(project: &ProjectFile, embed_catalog: bool) -> String {
                 stops,
                 coils,
                 encoder,
+                tray,
             } => {
                 let items: Vec<String> = objects.iter().map(|n| format!("{n:?}")).collect();
+                let tray = match tray {
+                    Some(t) => format!(
+                        ", tray_position={}, tray_size={}",
+                        py_tuple(&t.pose.position),
+                        py_tuple(&t.size)
+                    ),
+                    None => String::new(),
+                };
                 let stops = if stops.is_empty() {
                     String::new()
                 } else {
@@ -2528,7 +2538,7 @@ fn generate_python_impl(project: &ProjectFile, embed_catalog: bool) -> String {
                 };
                 let encoder = if *encoder { ", encoder=True" } else { "" };
                 out.push_str(&format!(
-                    "scene.add_linear_axis({:?}, objects=[{}], axis={}, speed={speed}, range={}, position={position}{stops}{coils}{encoder})\n",
+                    "scene.add_linear_axis({:?}, objects=[{}], axis={}, speed={speed}, range={}, position={position}{stops}{coils}{encoder}{tray})\n",
                     device.name,
                     items.join(", "),
                     py_tuple(axis),
@@ -3260,7 +3270,10 @@ fn generate_python_impl(project: &ProjectFile, embed_catalog: bool) -> String {
 
 /// Emits the part pinnings as `scene.set_part(...)` calls — after every
 /// resident, since each pins to one by name. The kind is always spelled
-/// out so the rebuild does not depend on name-space resolution.
+/// out so the rebuild does not depend on name-space resolution. An item
+/// names its parent; a generator's record goes back as it was recorded —
+/// the script still lists the boxes it made, so nothing done to them
+/// since is lost.
 fn py_parts(out: &mut String, parts: &[crate::part::PartEntry]) {
     use crate::part::PartAttr;
     if parts.is_empty() {
@@ -3270,6 +3283,9 @@ fn py_parts(out: &mut String, parts: &[crate::part::PartEntry]) {
     for entry in parts {
         let part = &entry.part;
         let mut kwargs = format!("kind={:?}", entry.kind.as_str());
+        if let Some(parent) = &entry.parent {
+            kwargs.push_str(&format!(", parent={parent:?}"));
+        }
         if let Some(catalog) = &part.catalog {
             kwargs.push_str(&format!(", catalog={:?}", catalog.display()));
         }
@@ -3305,6 +3321,13 @@ fn py_parts(out: &mut String, parts: &[crate::part::PartEntry]) {
                 kwargs.push_str(&format!(", attributes={{{key:?}: {literal}}}"));
             }
         }
+        if let Some(generator) = &entry.generator {
+            let json = serde_json::to_string(&generator.args).expect("generator args serialize");
+            kwargs.push_str(&format!(
+                ", generator=({:?}, json.loads({json:?}))",
+                generator.name
+            ));
+        }
         out.push_str(&format!("scene.set_part({:?}, {kwargs})\n", entry.target));
     }
 }
@@ -3320,6 +3343,8 @@ const PART_KEYWORDS: &[&str] = &[
     "description",
     "qty",
     "attributes",
+    "parent",
+    "generator",
 ];
 
 /// Emits the I/O map's assignment layer: nodes (channels as a JSON
@@ -4748,12 +4773,54 @@ mod tests {
             PartTargetKind::Group
         );
 
+        // An item under the fence — a line with no resident — and the
+        // record of the generator that made the fence.
+        scene
+            .set_item(
+                "fence/hardware/bolts",
+                Some("fence"),
+                Part {
+                    model: Some("M8x20".into()),
+                    qty: 48,
+                    ..Part::default()
+                },
+            )
+            .unwrap();
+        let mut args = serde_json::Map::new();
+        args.insert("height".into(), serde_json::json!(2.0));
+        args.insert("door".into(), serde_json::json!([1, 1]));
+        args.insert("model".into(), serde_json::Value::Null);
+        args.insert("note".into(), serde_json::json!("a \"quoted\" 名前"));
+        scene
+            .set_part_generator(
+                "fence",
+                None,
+                Some(crate::part::PartGenerator {
+                    name: "fence".into(),
+                    args,
+                }),
+            )
+            .unwrap();
+
         let json = scene.to_project().to_json();
         let reloaded = Scene::from_project(&ProjectFile::from_json(&json).unwrap()).unwrap();
         assert_eq!(reloaded.parts(), scene.parts());
         assert_eq!(reloaded.bom(), scene.bom());
 
         let py = generate_python(&reloaded.to_project());
+        assert!(py.contains("import json"), "{py}");
+        assert!(
+            py.contains(
+                "scene.set_part(\"fence/hardware/bolts\", kind=\"item\", parent=\"fence\", model=\"M8x20\", qty=48)"
+            ),
+            "{py}"
+        );
+        assert!(
+            py.contains(
+                r#"generator=("fence", json.loads("{\"door\":[1,1],\"height\":2.0,\"model\":null,\"note\":\"a \\\"quoted\\\" 名前\"}")))"#
+            ),
+            "{py}"
+        );
         assert!(
             py.contains(
                 "scene.set_part(\"simple_arm\", kind=\"robot\", manufacturer=\"FANUC\", model=\"M-20iD/25\", description=\"handling arm\", finish=\"RAL 1021\", mass_kg=250)"
@@ -4762,7 +4829,7 @@ mod tests {
         );
         assert!(
             py.contains(
-                "scene.set_part(\"fence\", kind=\"group\", catalog=\"botrail/fence-panel@abc123\", category=\"structure.fence\", qty=12, attributes={\"model\": \"shadowed\"})"
+                "scene.set_part(\"fence\", kind=\"group\", catalog=\"botrail/fence-panel@abc123\", category=\"structure.fence\", qty=12, attributes={\"model\": \"shadowed\"}, generator=(\"fence\","
             ),
             "{py}"
         );

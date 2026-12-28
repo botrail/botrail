@@ -5735,6 +5735,7 @@ pub(crate) mod tests {
                 stops: Vec::new(),
                 coils: Vec::new(),
                 encoder: true,
+                tray: None,
             },
         });
         scene.upsert_sequence(Sequence {

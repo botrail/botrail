@@ -326,6 +326,124 @@ is four of it in a row: 45 connectors a panel, the order the gripper's
 fingers allow measured (`--order`), the takt read off the table of who
 sets what (`--sweep`), and the acceptance test with the documents.
 
+## Joints the cell is built with
+
+The cover's screws are driven every cycle. The arm's four screws are
+driven once, when the cell is built — and so are the fixture's, the
+adapter's, a bracket's. Nobody programs those, but they decide what the
+builder has to make: a plate is drilled and tapped for what stands on it.
+[`bolt_on`][botrail.assembly.bolt_on] declares such a joint from **one**
+hole pattern, the mounted part's, and derives the plates' side of it:
+
+```python
+A = bt.assembly
+bt.parts.plate(scene, "base/adapter", (0.19, 0.19, 0.005), (0, 0, top + 0.0025), material="A5052")
+ARM_BASE = A.BoltPattern([A.Hole(f"m{i}", xy, "clearance", diameter_mm=8.4, grip_mm=16.0)
+                          for i, xy in enumerate(ON_THE_132_CIRCLE)])       # from the arm's manual
+A.bolt_on(scene, "base/arm_mount", "arm", onto="base/top", through=["base/adapter"],
+          pattern=ARM_BASE, fastener=A.iso4762(8, 35), torque_nm=20.0, min_engagement_mm=12.0)
+
+A.hole_table(scene, "base/top")       # 4 × M8x1.25 threaded, where the arm stands on the plate
+A.hole_table(scene, "base/adapter")   # 4 × Ø9 clearance (ISO 273, medium)
+```
+
+`part` is what the pattern belongs to — a robot, an obstacle or a group —
+`onto` the plate the joint ends in and `through` the plates between,
+nearest `part` first. The plates are box obstacles with a face square to
+the screws. What the screws do follows from the pattern's holes:
+
+| the pattern's holes | the screws | the plates |
+| --- | --- | --- |
+| `clearance` — `part` is drilled (a robot's base flange, a fixture bar) | go in from `part` | `through` are drilled to the thread's clearance; `onto` is threaded, `depth_mm` deep or right through |
+| `threaded` — `part` holds the threads (a tool flange, a guide block) | come from the far face of `onto` | every plate is drilled through |
+
+The pattern is in the frame `at` — a world pose on `part`'s mounting face,
++Z pointing from the plates into `part`. Left out, it is the part's own
+frame: a robot's base, a box's face on its −Z side, any other obstacle's
+origin (a group has none, so say `at`). A pattern a catalog package
+declares on one of its faces is read with
+[`pattern_of(ref, "mount")`][botrail.assembly.pattern_of]; one the package
+does not declare is typed from the product's manual, with its source beside
+it.
+
+What comes back is a [`Joint`][botrail.assembly.Joint] like the cover's
+(`a` the threaded side, `b` the side under the heads), so the same
+[`check`][botrail.assembly.check] reads it — and with `strict`, the
+default, a joint that cannot be made as declared is refused with the
+numbers:
+
+| finding | what is wrong |
+| --- | --- |
+| `stack_gap` | the stack does not close: `arm stands 5.00 mm above base/adapter` |
+| `hole_off_part` | a hole lands off the face of a plate it has to pass or end in |
+| `screw_mismatch` | the screw does not fit the pattern's hole: an M10 through Ø8.4, an M6 in an M5 thread |
+| `engagement_short`, `hole_bottom`, `torque_over_table` | what `check` finds in any joint: too little thread engaged, the tip through the thread's depth, the torque above the class's reference |
+
+**Nothing is put in the scene** — no screw bodies, no frames. The screws
+are one line of the bill, the [item](parts-and-bom.md#items-what-is-bought-but-has-no-body)
+`<name>/screws`, bought for the unit the joint is named under, with the
+identity a screw standing in a magazine has ([`Fastener.item`][botrail.assembly.Fastener.item],
+[`bt.parts.screws`][botrail.parts.screws]). The joint is kept on that
+line, so it rides the project file:
+[`joints(scene)`][botrail.assembly.joints] reads the cell's built joints
+back in a cell that was opened from a `.botrail`, and reads them **against
+the scene as it stands** — the plates' thicknesses and where the parts are
+are looked up, not remembered. Move the arm on its plate and the holes
+move in the table; make the adapter thicker without raising the arm and
+[`check_joints(scene)`][botrail.assembly.check_joints] says the stack no
+longer closes and the screw now runs short. It also finds two joints
+drilled into each other (`holes_overlap`) and a joint whose parts have left
+the scene (`joint_unreadable`).
+
+[`check_guides(scene)`][botrail.assembly.check_guides] reads a
+[linear guide](linear-motion.md#a-guide-how-far-its-blocks-can-run) the same
+way — against the scene as it stands: the axis that moves a guide's blocks
+is held against the rail they run on, so a stroke that was lengthened
+without the rail is found before the blocks leave it.
+
+[`check_frames(scene)`][botrail.assembly.check_frames] does it for the
+frames: every member of an aluminium frame that was declared to carry a
+load is held to the
+[deflection guide its maker publishes](standard-parts.md#rating-a-rail-against-the-makers-guide),
+at the length it is cut to now — a base made wider without a second look at
+its rails is found the same way.
+
+[`hole_table(scene, plate)`][botrail.assembly.hole_table] is what a made
+plate is drilled by: every hole the cell's joints put in it, in the
+plate's own coordinates — `x_mm` / `y_mm` from the corner at the box's
+(−, −), seen from the face `view` (`+z`: the top of a plate lying flat) —
+with its `kind` (`threaded`, `clearance`, or `locating` for a locator of
+the pattern), `size` (`M8x1.25`, `Ø9`), `depth_mm` (`None` is right
+through), the `face` it is made from, and the joint and screw it is for.
+[`export_fabrication_sheet`][botrail.assembly.export_fabrication_sheet]
+writes the cell's [made parts](parts-and-bom.md#made-parts-a-plate-has-no-part-number)
+with those tables, the joints with their screws, torque and engagement,
+and what `check_joints` finds — Markdown for the quotation, CSV (a line
+per hole) for whoever programs the drill;
+[`fabrication_section`][botrail.assembly.fabrication_section] is the same
+as a section of the cell report.
+
+```text
+## base/top — top (A5052 t20 1000x945)
+
+A5052, t20 mm, 1000 × 945 mm, 50.652 kg, qty 1 — the base's plate, tapped for the arm and the nest
+
+X (over 945) and Y (over 1000) in mm from the corner at the part's (−, −), seen from its +z face.
+
+| # | X | Y | hole | kind | depth | from | joint | id | screw |
+| 1 | 511.67 | 793.33 | M8x1.25 | threaded | through | +z | base/arm_mount | m0 | ISO 4762 M8x35-8.8 |
+```
+
+[`examples/assembly/misumi_frame_cell_demo.py`](https://github.com/neka-nat/botrail/blob/main/examples/assembly/misumi_frame_cell_demo.py)
+is the worked example: the arm's M8 from the hole pattern its manual
+gives, through a spacer into the base's top plate, and the nest's M5.
+
+The sheet says what botrail knows and no more. Positions are nominal — no
+tolerances, fits, counterbores or surface finish — and a part fixed
+another way (a plate on its frame by T-nuts, a welded bracket) is not
+drilled for it there. Washers, nuts and locating pins are not counted, and
+a screw's length is yours to choose: the joint says whether it engages.
+
 ## What is not simulated
 
 Threads are not contact: the rundown after the engage move is the tool's
